@@ -1,0 +1,250 @@
+---
+language: typescript
+level: intermediate
+module: Utility types and immutability
+order: 18
+title: Utility type recipes
+description: Combine mapped, conditional and indexed access types into small helpers, test them, and know when to stop.
+minVersion: "5.0"
+objectives:
+  - Write `ValueOf`, `Prettify` and `DeepReadonly`
+  - Require at least one of several optional properties
+  - Test a type with `@ts-expect-error`
+estimatedMinutes: 40
+fundamentals: []
+---
+
+The [built-in utility types](../built-in-utility-types/) stop at one level and a handful of shapes. The operators from the last module let you write the rest. These four recipes are common enough to recognise on sight.
+
+## ValueOf
+
+`keyof` gives the keys of a type. Indexing by all of them gives the values.
+
+```ts title="rc_value.ts"
+type ValueOf<T> = T[keyof T];
+
+const ports = { http: 80, https: 443 } as const;
+type Port = ValueOf<typeof ports>;
+
+const port: Port = 443;
+console.log(port);
+```
+
+`Port` is `80 | 443`.
+
+```bash frame="terminal"
+node rc_value.ts
+```
+
+```text
+443
+```
+
+## Prettify
+
+Hovering an intersection shows `Named & Aged`, which hides the actual properties. A mapped type over every key flattens it into one object type.
+
+```ts title="rc_prettify.ts"
+type Prettify<T> = { [K in keyof T]: T[K] } & {};
+
+type Named = { name: string };
+type Aged = { age: number };
+
+type Person = Prettify<Named & Aged>;
+
+const person: Person = { name: "Ada", age: 36 };
+console.log(person);
+```
+
+Hovering `Person` now lists `name` and `age`. It changes what you read, not what is assignable.
+
+```bash frame="terminal"
+node rc_prettify.ts
+```
+
+```text
+{ name: 'Ada', age: 36 }
+```
+
+## DeepReadonly
+
+A recursive type applies `readonly` at every level. Functions are returned unchanged first, because mapping over a function loses the ability to call it.
+
+```ts title="rc_deep.ts"
+type DeepReadonly<T> = T extends (...args: never[]) => unknown
+  ? T
+  : T extends object
+    ? { readonly [K in keyof T]: DeepReadonly<T[K]> }
+    : T;
+
+type Config = { server: { hosts: string[] }; log: () => void };
+
+const config: DeepReadonly<Config> = {
+  server: { hosts: ["a"] },
+  log: () => console.log("ok"),
+};
+```
+
+The `T extends object` branch handles arrays too: a [mapped type](../mapped-types/) over an array gives an array. Now test it.
+
+```ts title="rc_deep.ts (continued)"
+// @ts-expect-error: nested arrays are readonly
+config.server.hosts.push("b");
+// @ts-expect-error: nested properties are readonly
+config.server.hosts = [];
+
+config.log();
+```
+
+Each `@ts-expect-error` asserts that the next line fails to compile. If `DeepReadonly` stopped protecting nested values, the comment would have nothing to suppress and `tsc` would report it. That is a type test.
+
+The two bad lines still change the object if you run the file, because types are erased. Also note that a `Map` or `Set` inside stays writable: its `set` or `add` method is a function, so it is returned unchanged. Give them their own branch if your data has them.
+
+## RequireAtLeastOne
+
+A contact needs an email or a phone, or both. For each key `K`, this recipe makes a type where `K` is required and the rest stay optional, then takes the union of them.
+
+```ts title="rc_one.ts"
+type RequireAtLeastOne<T> = {
+  [K in keyof T]-?: Required<Pick<T, K>> & Partial<Omit<T, K>>;
+}[keyof T];
+
+type Contact = RequireAtLeastOne<{ email?: string; phone?: string }>;
+
+const byMail: Contact = { email: "ada@example.org" };
+const both: Contact = { email: "a@b.org", phone: "555" };
+// @ts-expect-error: neither field is present
+const neither: Contact = {};
+
+console.log(byMail, both, neither);
+```
+
+`-?` removes the optional marker while mapping, and the `[keyof T]` at the end collects the variants into a union.
+
+```bash frame="terminal"
+node rc_one.ts
+```
+
+```text
+{ email: 'ada@example.org' } { email: 'a@b.org', phone: '555' } {}
+```
+
+## When a recipe is too clever
+
+A type is code that someone must debug, often through a long error message. Prefer a written-out type when:
+
+- there are only two or three cases, which a [discriminated union](../../beginner/discriminated-unions/) states directly;
+- errors from the helper name its internals instead of your domain;
+- you need a comment longer than the type to explain it.
+
+## Common pitfalls
+
+- **Recursion without a base case.** Handle primitives and functions before mapping.
+- **Testing only what should work.** A helper that returns `any` passes every positive test. Add `@ts-expect-error` cases.
+- **A stray `@ts-expect-error`.** It accepts any error, including a typo on that line. Keep the line minimal.
+
+<Exercise title="Nullable properties">
+
+Write `NullableProps<T>`, allowing `null` for every property while keeping each one required. Show that `note: null` is accepted and that `{}` is not. Print the note and the key count of the rejected object. Expected output: `null 0`.
+
+<Solution>
+
+```ts title="ex_nullable.ts"
+type NullableProps<T> = { [K in keyof T]: T[K] | null };
+
+const row: NullableProps<{ id: number; note: string }> = {
+  id: 1,
+  note: null,
+};
+// @ts-expect-error: a missing property is not the same as null
+const bad: NullableProps<{ id: number }> = {};
+
+console.log(row.note, Object.keys(bad).length);
+```
+
+```text
+null 0
+```
+
+</Solution>
+
+</Exercise>
+
+<Exercise title="Keys by value type">
+
+Write `KeysOfType<T, V>`, the keys whose value fits `V`. Use it so `total(item, key)` accepts only number properties and returns double the value. Test `price` 3 and `stock` 7, and show that `"name"` is rejected. Expected output: `6 14`, then `name`.
+
+<Solution>
+
+```ts title="ex_keys_by.ts"
+type KeysOfType<T, V> = {
+  [K in keyof T]: T[K] extends V ? K : never;
+}[keyof T];
+
+type Item = { name: string; price: number; stock: number };
+
+function total(item: Item, key: KeysOfType<Item, number>): number {
+  return item[key] * 2;
+}
+
+const pen: Item = { name: "Pen", price: 3, stock: 7 };
+console.log(total(pen, "price"), total(pen, "stock"));
+// @ts-expect-error: "name" is not a number property
+const wrong: KeysOfType<Item, number> = "name";
+console.log(wrong);
+```
+
+```text
+6 14
+name
+```
+
+Mapping to the key or `never`, then indexing, is the standard way to filter keys.
+
+</Solution>
+
+</Exercise>
+
+<Exercise title="Exactly one">
+
+Write `ExactlyOne<T>`: one property present, the others absent. Apply it to `{ id: number; slug: string }`, print both valid forms, and assert that passing both is an error. Expected output: `id 7`, `slug intro`.
+
+<Solution>
+
+```ts title="ex_exactly_one.ts"
+type ExactlyOne<T> = {
+  [K in keyof T]: Pick<T, K> &
+    Partial<Record<Exclude<keyof T, K>, never>>;
+}[keyof T];
+
+type Target = ExactlyOne<{ id: number; slug: string }>;
+
+function show(target: Target): string {
+  return target.id === undefined ? `slug ${target.slug}` : `id ${target.id}`;
+}
+
+console.log(show({ id: 7 }));
+console.log(show({ slug: "intro" }));
+// @ts-expect-error: both are present
+show({ id: 7, slug: "intro" });
+```
+
+```text
+id 7
+slug intro
+```
+
+`Record<..., never>` with `Partial` means "if this key appears, nothing can go in it".
+
+</Solution>
+
+</Exercise>
+
+## Recap
+
+- `T[keyof T]` collects values; a mapped type plus `& {}` flattens intersections.
+- Recursive mapped types reach every level.
+- A union built from a mapped type expresses "at least one".
+- Test types with `@ts-expect-error`, and stop when a plain type reads better.
+
+This completes the utility types module.

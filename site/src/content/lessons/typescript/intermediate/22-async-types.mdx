@@ -1,0 +1,303 @@
+---
+language: typescript
+level: intermediate
+module: Narrowing and safety in depth
+order: 22
+title: Typing async code
+description: Type promises, combinators and async iteration, and catch the missing await.
+minVersion: "5.0"
+objectives:
+  - Annotate async functions with `Promise<T>`
+  - Read the types that `Promise.all` and `allSettled` produce
+  - Type async iteration and notice unhandled promises
+estimatedMinutes: 35
+fundamentals: []
+---
+
+This lesson adds types to what you know from [async and await](../../../javascript/intermediate/async-await/). The run-time behaviour is unchanged: types do not make a program wait.
+
+## Promise of T
+
+An `async` function always returns a promise, so its annotation is `Promise<T>`, where `T` is what you `return`. `await` gives back `T`.
+
+```ts title="as_basic.ts"
+type User = { id: number; name: string };
+
+async function findUser(id: number): Promise<User | undefined> {
+  return id === 1 ? { id, name: "Ada" } : undefined;
+}
+
+const user = await findUser(1);
+console.log(user?.name);
+export {};
+```
+
+`export {}` marks the file as a module so that `await` is allowed at the top level.
+
+```bash frame="terminal"
+node as_basic.ts
+```
+
+```text
+Ada
+```
+
+`user` is `User | undefined`, which is why `?.` is there. Annotate exported functions, so a change to the body cannot silently change what callers get. To name the value inside a promise type, use [`Awaited`](../built-in-utility-types/).
+
+## Combinators keep each type
+
+Given an array literal, [`Promise.all`](../../../javascript/intermediate/promise-combinators/) returns a tuple with one type per input. `allSettled` returns results whose `status` is a discriminant: `value` exists only on the fulfilled ones.
+
+```ts title="as_all.ts"
+const count = Promise.resolve(3);
+const label = Promise.resolve("items");
+
+const [n, word] = await Promise.all([count, label]);
+console.log(n.toFixed(0), word.toUpperCase());
+
+const results = await Promise.allSettled([count, label]);
+for (const result of results) {
+  if (result.status === "fulfilled") console.log(result.value);
+}
+export {};
+```
+
+```bash frame="terminal"
+node as_all.ts
+```
+
+```text
+3 ITEMS
+3
+items
+```
+
+The `reason` of a rejected result is `any`. Treat it as you would a [caught value](../errors-and-catch/).
+
+## The missing await
+
+A promise is an object, so it is always truthy. The compiler catches this in a condition:
+
+```ts title="as_forgot.ts"
+async function isAllowed(user: string): Promise<boolean> {
+  return user === "ada";
+}
+
+async function open(user: string): Promise<string> {
+  if (isAllowed(user)) return "opened";
+  return "denied";
+}
+
+console.log(await open("eve"));
+export {};
+```
+
+Run without checking, it opens for anyone.
+
+```bash frame="terminal"
+node as_forgot.ts
+```
+
+```text
+opened
+```
+
+```bash frame="terminal"
+npx tsc --noEmit --ignoreConfig --pretty false as_forgot.ts
+```
+
+```text
+as_forgot.ts(6,7): error TS2801: This condition will always return true since this 'Promise<boolean>' is always defined.
+```
+
+## Floating promises
+
+A **floating promise** is one that nothing awaits or catches. If it rejects, Node by default ends the process. `tsc` does **not** report it:
+
+```ts
+async function main(): Promise<void> {
+  save(""); // compiles, and the rejection is unhandled
+}
+```
+
+Either `await` the call, or attach a `catch` when you mean to carry on:
+
+```ts title="as_floating.ts"
+async function save(item: string): Promise<void> {
+  if (item === "") throw new Error("empty item");
+}
+
+async function main(): Promise<void> {
+  save("").catch((error: Error) => console.log(error.message));
+  console.log("saving");
+}
+
+await main();
+export {};
+```
+
+The message from `main` prints before the rejection is handled.
+
+```bash frame="terminal"
+node as_floating.ts
+```
+
+```text
+saving
+empty item
+```
+
+A type-aware lint rule, `no-floating-promises` in [typescript-eslint](https://typescript-eslint.io/rules/no-floating-promises/), finds the ones you miss.
+
+## Async iteration
+
+An [async generator](../../../javascript/intermediate/async-iteration/) is typed `AsyncGenerator<T>`, and `for await` gives each `T`.
+
+```ts title="as_iterate.ts"
+async function* pages(total: number): AsyncGenerator<string[]> {
+  for (let page = 1; page <= total; page++) {
+    yield [`item ${page}a`, `item ${page}b`];
+  }
+}
+
+for await (const items of pages(2)) {
+  console.log(items.join(", "));
+}
+export {};
+```
+
+```bash frame="terminal"
+node as_iterate.ts
+```
+
+```text
+item 1a, item 1b
+item 2a, item 2b
+```
+
+Accept `AsyncIterable<T>` in parameters: it fits generators, streams and your own iterables.
+
+## Common pitfalls
+
+- **`forEach` with an async callback.** Its `void` return type [accepts the promise](../../beginner/void-and-undefined/) and nothing waits. Use `for...of` or `Promise.all` over `map`.
+- **Annotating `: User` on an `async` function.** The return type must be `Promise<User>`.
+- **`return` without `await` inside `try`.** A later rejection skips your `catch`.
+
+<Exercise title="Map with a limit">
+
+Write `mapAsync(items, limit, fn)` that runs at most `limit` calls at once and keeps the input order. With delays `[30, 10, 20, 5]` and a limit of 2, double each and record the peak. Expected output: `[ 60, 20, 40, 10 ] 2`.
+
+<Solution>
+
+```ts title="ex_map_async.ts"
+import { setTimeout as sleep } from "node:timers/promises";
+
+async function mapAsync<T, U>(
+  items: readonly T[],
+  limit: number,
+  fn: (item: T) => Promise<U>,
+): Promise<U[]> {
+  const results: U[] = [];
+  const queue = items.entries();
+  async function worker(): Promise<void> {
+    for (const [i, item] of queue) results[i] = await fn(item);
+  }
+  await Promise.all(Array.from({ length: limit }, worker));
+  return results;
+}
+
+let running = 0;
+let peak = 0;
+const doubled = await mapAsync([30, 10, 20, 5], 2, async (ms) => {
+  peak = Math.max(peak, ++running);
+  await sleep(ms);
+  running--;
+  return ms * 2;
+});
+
+console.log(doubled, peak);
+```
+
+```text
+[ 60, 20, 40, 10 ] 2
+```
+
+The workers share one iterator, so each item is taken once. `timers/promises` provides a [promise-based delay](../../../javascript/intermediate/cancellation/).
+
+</Solution>
+
+</Exercise>
+
+<Exercise title="A deadline">
+
+Write `within<T>(work, ms)` that resolves to the result, or `"late"`. Cancel the timer afterwards. Try 5 ms of work with a 200 ms limit, then the reverse, with value 42. Expected output: `42`, then `late`.
+
+<Solution>
+
+```ts title="ex_timeout.ts"
+import { setTimeout as sleep } from "node:timers/promises";
+
+async function within<T>(work: Promise<T>, ms: number): Promise<T | "late"> {
+  const stop = new AbortController();
+  const timer = sleep(ms, "late" as const, { signal: stop.signal });
+  try {
+    return await Promise.race([work, timer]);
+  } finally {
+    stop.abort();
+  }
+}
+
+console.log(await within(sleep(5, 42), 200));
+console.log(await within(sleep(200, 42), 5));
+```
+
+```text
+42
+late
+```
+
+The return type `T | "late"` forces callers to handle both. The slow work itself still finishes.
+
+</Solution>
+
+</Exercise>
+
+<Exercise title="Collect a stream">
+
+Write a generic `collect` that turns any `AsyncIterable<T>` into `Promise<T[]>`. Feed it a generator that yields `a` and `b`, and join the result. Expected output: `ab`.
+
+<Solution>
+
+```ts title="ex_collect.ts"
+async function collect<T>(source: AsyncIterable<T>): Promise<T[]> {
+  const all: T[] = [];
+  for await (const item of source) all.push(item);
+  return all;
+}
+
+async function* letters() {
+  yield "a";
+  yield "b";
+}
+
+console.log((await collect(letters())).join(""));
+export {};
+```
+
+```text
+ab
+```
+
+`T` is inferred from the generator, so the result is `string[]`.
+
+</Solution>
+
+</Exercise>
+
+## Recap
+
+- `async` functions return `Promise<T>`, and `await` recovers `T`.
+- `Promise.all` keeps a type for each position.
+- The compiler catches a promise used as a condition, but not a floating one.
+
+This completes the narrowing and safety module.

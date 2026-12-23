@@ -1,0 +1,269 @@
+---
+language: typescript
+level: intermediate
+module: Utility types and immutability
+order: 14
+title: Built-in utility types
+description: Derive new types from one model with Partial, Pick, Omit, Record, ReturnType and the rest of the standard library.
+minVersion: "5.0"
+objectives:
+  - Derive create and update shapes from one object type
+  - Filter unions with `Exclude` and `Extract`
+  - Read the parameter, return and awaited types of a function
+estimatedMinutes: 35
+fundamentals: []
+---
+
+An application rarely has one version of a shape. A stored user has an `id`, a new user does not, and an update may carry any subset of fields. If you write three types by hand, they drift apart. TypeScript ships generic types that derive one shape from another, built from the [mapped](../mapped-types/) and [conditional](../conditional-types/) types you already know. They are global, so there is nothing to import. The full list is in the [utility types reference](https://www.typescriptlang.org/docs/handbook/utility-types.html).
+
+## Object shapes
+
+`Omit<T, K>` drops properties, `Pick<T, K>` keeps only the named ones, and `Partial<T>` makes every property optional.
+
+```ts title="ut_dto.ts"
+type User = { id: number; name: string; email: string };
+
+type CreateUser = Omit<User, "id">;
+type UpdateUser = Partial<CreateUser>;
+
+const draft: CreateUser = { name: "Ada", email: "ada@example.org" };
+const patch: UpdateUser = { email: "ada@example.com" };
+
+const saved: User = { id: 1, ...draft, ...patch };
+console.log(saved.name, saved.email);
+```
+
+Add a property to `User` and both derived types follow.
+
+```bash frame="terminal"
+node ut_dto.ts
+```
+
+```text
+Ada ada@example.com
+```
+
+`Required<T>` is the opposite of `Partial<T>`, and `Readonly<T>` marks every property read-only. All of these are **shallow**: they change the top level only.
+
+## Omit does not check its keys
+
+`Pick` requires each key to exist in the type. `Omit` accepts any key, so a misspelling removes nothing:
+
+```ts title="ut_omit.ts"
+type User = { id: number; name: string; password: string };
+
+type PublicUser = Omit<User, "pasword">;
+
+const shown: PublicUser = { id: 1, name: "Ada", password: "secret" };
+console.log(Object.keys(shown));
+```
+
+This type-checks, and `PublicUser` still has `password`.
+
+```bash frame="terminal"
+node ut_omit.ts
+```
+
+```text
+[ 'id', 'name', 'password' ]
+```
+
+When a type must not leak a field, list what to keep with `Pick`.
+
+## Record and union filters
+
+`Record<K, V>` builds an object type with one `V` for each key in `K`. With a union of literals as `K`, a missing key is an error. `Exclude<T, U>` removes union members that fit `U`, and `Extract<T, U>` keeps them.
+
+```ts title="ut_record.ts"
+type Role = "admin" | "editor" | "reader";
+
+const canDelete: Record<Role, boolean> = {
+  admin: true,
+  editor: false,
+  reader: false,
+};
+
+type Staff = Exclude<Role, "reader">;
+type Writer = Extract<Role, "editor" | "author">;
+
+const staff: Staff[] = ["admin", "editor"];
+const writer: Writer = "editor";
+
+console.log(staff.filter((r) => canDelete[r]), writer);
+```
+
+`"author"` is not in `Role`, so `Extract` leaves only `"editor"`.
+
+```bash frame="terminal"
+node ut_record.ts
+```
+
+```text
+[ 'admin' ] editor
+```
+
+`NonNullable<T>`, used in [type predicates](../type-predicates/), is the same idea for `null` and `undefined`.
+
+## Types from functions
+
+Sometimes the function is the source of truth and you have no named type for its result. `ReturnType<F>` and `Parameters<F>` read them from the function's type, which you get with `typeof`.
+
+```ts title="ut_function.ts"
+function openOrder(table: number, ...items: string[]) {
+  return { table, items, open: true };
+}
+
+type Args = Parameters<typeof openOrder>;
+type Order = ReturnType<typeof openOrder>;
+
+const args: Args = [4, "tea", "cake"];
+const order: Order = openOrder(...args);
+
+console.log(order.table, order.items.length);
+```
+
+`Args` is a tuple, so it spreads back into the call.
+
+```bash frame="terminal"
+node ut_function.ts
+```
+
+```text
+4 2
+```
+
+An `async` function returns a promise. `Awaited<T>` unwraps it, through any number of layers.
+
+```ts title="ut_awaited.ts"
+async function loadScores() {
+  return [90, 72, 85];
+}
+
+type Scores = Awaited<ReturnType<typeof loadScores>>;
+
+function best(scores: Scores): number {
+  return Math.max(...scores);
+}
+
+console.log(best(await loadScores()));
+export {};
+```
+
+The `export {}` line makes the file a module, which top-level `await` needs.
+
+```bash frame="terminal"
+node ut_awaited.ts
+```
+
+```text
+90
+```
+
+## NoInfer
+
+`NoInfer<T>` <Since v="5.4" /> is the odd one out: it changes no shape. It stops one argument from taking part in type inference, as covered in [NoInfer](../noinfer/).
+
+## Common pitfalls
+
+- **Expecting depth.** `Partial` of a nested object does not make the inner properties optional. See [utility type recipes](../utility-type-recipes/).
+- **Trusting `Omit` to strip data.** It changes the type only. An object with a `password` still has it at run time and in `JSON.stringify`.
+- **`Parameters` of an overloaded function.** Only the last [overload](../../beginner/overloads/) is read.
+- **Deriving too much.** `Partial<Omit<Pick<...>>>` chains are hard to read. Name the middle steps.
+
+<Exercise title="A complete book">
+
+Given `type Book = { isbn: string; title: string; year?: number }`, write `complete(book: Required<Book>)` returning `title (year)`. Build a full book from a draft without a year, using `1815` as the fallback. Expected output: `Emma (1815)`.
+
+<Solution>
+
+```ts title="ex_dto.ts"
+type Book = { isbn: string; title: string; year?: number };
+
+function complete(book: Required<Book>): string {
+  return `${book.title} (${book.year})`;
+}
+
+const draft: Book = { isbn: "1", title: "Emma" };
+const full = { ...draft, year: draft.year ?? 1815 };
+
+console.log(complete(full));
+```
+
+```text
+Emma (1815)
+```
+
+Passing the draft itself is an error, because `year` may be missing.
+
+</Solution>
+
+</Exercise>
+
+<Exercise title="A shop listing">
+
+From a `Product` with `sku`, `name`, `price` and `cost`, derive `Listing` with only `name` and `price`. Write `toListing` so `cost` never leaves the function. Expected output: `{ name: 'Mug', price: 9 }`.
+
+<Solution>
+
+```ts title="ex_pick.ts"
+type Product = { sku: string; name: string; price: number; cost: number };
+type Listing = Pick<Product, "name" | "price">;
+
+function toListing({ name, price }: Product): Listing {
+  return { name, price };
+}
+
+const mug = { sku: "m1", name: "Mug", price: 9, cost: 4 };
+console.log(toListing(mug));
+```
+
+```text
+{ name: 'Mug', price: 9 }
+```
+
+The type describes the result. Building a new object is what removes the data.
+
+</Solution>
+
+</Exercise>
+
+<Exercise title="Count the calls">
+
+Write `logged(fn)` that returns `run`, with the same parameters and result as `fn`, and `count()`. Use `Parameters` and `ReturnType`. Wrap an adder, print `add.run(2, 3).toFixed(1)`, then print `add.run(4, 4)` and the count together. Expected output: `5.0`, then `8 2`.
+
+<Solution>
+
+```ts title="ex_wrap.ts"
+function logged<F extends (...args: never[]) => unknown>(fn: F) {
+  let calls = 0;
+  const run = (...args: Parameters<F>) => {
+    calls += 1;
+    return fn(...args) as ReturnType<F>;
+  };
+  return { run, count: () => calls };
+}
+
+const add = logged((a: number, b: number) => a + b);
+console.log(add.run(2, 3).toFixed(1));
+console.log(add.run(4, 4), add.count());
+```
+
+```text
+5.0
+8 2
+```
+
+`never[]` as the constraint accepts a function with any parameters. The `as` is needed because inside `logged` the result is still `unknown`.
+
+</Solution>
+
+</Exercise>
+
+## Recap
+
+- `Partial`, `Required`, `Readonly`, `Pick` and `Omit` reshape objects, one level deep.
+- `Record`, `Exclude` and `Extract` work with unions.
+- `ReturnType`, `Parameters` and `Awaited` read types back out of functions.
+- `Omit` does not check key names.
+
+Next: making data that cannot be changed by accident.

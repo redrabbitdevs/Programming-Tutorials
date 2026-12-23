@@ -1,0 +1,289 @@
+---
+language: typescript
+level: intermediate
+module: Utility types and immutability
+order: 16
+title: The satisfies operator
+description: Check a value against a type and keep the precise type the compiler inferred.
+minVersion: "5.0"
+objectives:
+  - Choose between an annotation, `satisfies` and `as`
+  - Keep literal keys and value types in a checked config object
+  - Combine `as const` with `satisfies`
+estimatedMinutes: 30
+fundamentals: []
+---
+
+A config object needs two things that used to conflict: a check that it has the right shape, and a type as precise as what you wrote. The `satisfies` operator gives both.
+
+## What an annotation loses
+
+```ts title="sa_annotate.ts"
+type Color = string | [number, number, number];
+type Theme = Record<string, Color>;
+
+const theme: Theme = {
+  text: "black",
+  accent: [255, 136, 0],
+};
+
+console.log(theme.text.toUpperCase());
+```
+
+`theme.text` is clearly a string, but the annotation made its type `Color`, so the compiler has forgotten.
+
+```bash frame="terminal"
+npx tsc --noEmit --ignoreConfig --pretty false sa_annotate.ts
+```
+
+```text
+sa_annotate.ts(9,24): error TS2339: Property 'toUpperCase' does not exist on type 'Color'.
+  Property 'toUpperCase' does not exist on type '[number, number, number]'.
+```
+
+## satisfies
+
+Write `satisfies Type` after the value. The compiler checks the value against the type, then keeps the inferred type.
+
+```ts title="sa_satisfies.ts"
+type Color = string | [number, number, number];
+type Theme = Record<string, Color>;
+
+const theme = {
+  text: "black",
+  accent: [255, 136, 0],
+} satisfies Theme;
+
+console.log(theme.text.toUpperCase());
+console.log(theme.accent.join(","));
+```
+
+`text` is a `string` and `accent` is a tuple.
+
+```bash frame="terminal"
+node sa_satisfies.ts
+```
+
+```text
+BLACK
+255,136,0
+```
+
+The target type still guides inference: without `satisfies Theme`, `accent` would be inferred as `number[]`.
+
+## The check is strict
+
+A wrong value, an extra property and a missing property are all reported, just as with an annotation.
+
+```ts title="sa_errors.ts"
+type Settings = { port: number; host: string };
+
+const a = { port: "80", host: "x" } satisfies Settings;
+const b = { port: 80, host: "x", tls: true } satisfies Settings;
+const c = { port: 80 } satisfies Settings;
+
+console.log(a.port, b.tls, c.port);
+```
+
+```bash frame="terminal"
+npx tsc --noEmit --ignoreConfig --pretty false sa_errors.ts
+```
+
+```text
+sa_errors.ts(3,13): error TS2322: Type 'string' is not assignable to type 'number'.
+sa_errors.ts(4,34): error TS2353: Object literal may only specify known properties, and 'tls' does not exist in type 'Settings'.
+sa_errors.ts(5,24): error TS2741: Property 'host' is missing in type '{ port: number; }' but required in type 'Settings'.
+```
+
+## Not the same as `as`
+
+A [type assertion](../../beginner/any-unknown-never/) with `as` tells the compiler to believe you. It allows properties to be missing:
+
+```ts title="sa_as.ts"
+type Settings = { port: number; host: string };
+
+const settings = { port: 80 } as Settings;
+
+try {
+  console.log(settings.host.toUpperCase());
+} catch (error) {
+  console.log((error as Error).name);
+}
+```
+
+No compile error, and the program fails when it runs.
+
+```bash frame="terminal"
+node sa_as.ts
+```
+
+```text
+TypeError
+```
+
+| You write | Checked | Resulting type |
+|---|---|---|
+| `const x: T = value` | yes | `T` |
+| `const x = value satisfies T` | yes | inferred from `value` |
+| `const x = value as T` | barely | `T` |
+
+Annotate when later code should see `T`, for example a variable you will reassign. Use `satisfies` for a constant whose details matter.
+
+## Keeping the keys
+
+`Record<string, Price>` would forget which items exist. With `satisfies`, `keyof typeof` still lists them.
+
+```ts title="sa_keys.ts"
+type Price = { cents: number };
+
+const menu = {
+  tea: { cents: 250 },
+  cake: { cents: 400 },
+} satisfies Record<string, Price>;
+
+type Item = keyof typeof menu;
+
+function cost(item: Item): number {
+  return menu[item].cents;
+}
+
+console.log(cost("tea") + cost("cake"));
+```
+
+`cost("coffee")` would be a compile error.
+
+```bash frame="terminal"
+node sa_keys.ts
+```
+
+```text
+650
+```
+
+## as const satisfies
+
+`satisfies` alone still widens some literals: a `next: "pay"` property would have type `string`. Put [`as const`](../../beginner/literal-types/) first to keep every literal, then check it.
+
+```ts title="sa_const.ts"
+type Step = { readonly id: string; readonly next: string | null };
+
+const steps = [
+  { id: "cart", next: "pay" },
+  { id: "pay", next: null },
+] as const satisfies readonly Step[];
+
+type StepId = (typeof steps)[number]["id"];
+
+const current: StepId = "pay";
+console.log(current, steps[0].next);
+```
+
+The target says `readonly Step[]`, because `as const` produces a read-only array, which does not fit `Step[]`.
+
+```bash frame="terminal"
+node sa_const.ts
+```
+
+```text
+pay pay
+```
+
+## Common pitfalls
+
+- **Expecting `satisfies` to change the type.** It adds no properties and removes none.
+- **Using it on a variable you reassign.** The inferred type comes from the first value, not from the target. Annotate a `let` with the type you want it to hold.
+- **A mutable target after `as const`.** Use `readonly` arrays in the target type.
+
+<Exercise title="A route table">
+
+Define `Route` with a `path` of type `` `/${string}` `` and a boolean `auth`. Declare `home` (`/`) and `account` (`/account`, with auth) so that paths stay literal and every route is checked. Derive the union `Path` and print the account path and its flag. Expected output: `/account true`.
+
+<Solution>
+
+```ts title="ex_routes.ts"
+type Route = { path: `/${string}`; auth: boolean };
+
+const routes = {
+  home: { path: "/", auth: false },
+  account: { path: "/account", auth: true },
+} as const satisfies Record<string, Route>;
+
+type Path = (typeof routes)[keyof typeof routes]["path"];
+
+const target: Path = "/account";
+console.log(target, routes.account.auth);
+```
+
+```text
+/account true
+```
+
+A path without the leading slash fails to compile.
+
+</Solution>
+
+</Exercise>
+
+<Exercise title="Typed handlers without annotations">
+
+Given events `"open"` and `"close"`, write a handlers object where each takes a file name. Do not annotate the parameters. Uppercase the name in `open`. Call both with `"a.txt"`. Expected output: `opened A.TXT`, then `closed a.txt`.
+
+<Solution>
+
+```ts title="ex_handlers.ts"
+type Event = "open" | "close";
+type Handlers = Record<Event, (name: string) => string>;
+
+const handlers = {
+  open: (name) => `opened ${name.toUpperCase()}`,
+  close: (name) => `closed ${name}`,
+} satisfies Handlers;
+
+console.log(handlers.open("a.txt"));
+console.log(handlers.close("a.txt"));
+```
+
+```text
+opened A.TXT
+closed a.txt
+```
+
+`satisfies` gives the arrow functions their parameter types, so there is no implicit `any`.
+
+</Solution>
+
+</Exercise>
+
+<Exercise title="Plan limits">
+
+Declare limits `free: 10` and `pro: 100`, requiring exactly those two keys and number values. Print their sum and their difference. Expected output: `110 90`.
+
+<Solution>
+
+```ts title="ex_limits.ts"
+const limits = {
+  free: 10,
+  pro: 100,
+} satisfies Record<"free" | "pro", number>;
+
+const sum = Object.values(limits).reduce((total, n) => total + n, 0);
+console.log(sum, limits.pro - limits.free);
+```
+
+```text
+110 90
+```
+
+Delete `pro` and the compiler reports the missing key.
+
+</Solution>
+
+</Exercise>
+
+## Recap
+
+- `satisfies` checks a value and keeps its inferred type.
+- An annotation replaces the type; `as` mostly skips the check.
+- `as const satisfies T` keeps every literal and still checks, with a `readonly` target.
+
+Next: enums, and what to write instead.
