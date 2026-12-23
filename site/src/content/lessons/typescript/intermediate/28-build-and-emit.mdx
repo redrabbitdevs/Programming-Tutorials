@@ -1,0 +1,206 @@
+---
+language: typescript
+level: intermediate
+module: Configuration and tooling
+order: 28
+title: Emitting JavaScript with tsc
+description: Compile a src folder to JavaScript and declaration files, map errors back to TypeScript, and rebuild on save.
+minVersion: "5.7"
+objectives:
+  - Set `outDir`, `rootDir`, `declaration` and `sourceMap`
+  - Keep `.ts` import paths working in the output
+  - Use `noEmitOnError` and `--watch`
+estimatedMinutes: 30
+fundamentals: []
+---
+
+Node runs your `.ts` files, so you may never need output. You do when you publish a package, target a runtime without type stripping, or use syntax that cannot be stripped.
+
+## A project to build
+
+Two files under `src/`:
+
+```ts title="math.ts"
+export function add(a: number, b: number): number {
+  return a + b;
+}
+```
+The entry point imports it with `.ts`:
+
+```ts title="main.ts"
+import { add } from "./math.ts";
+
+console.log(add(2, 3));
+```
+The config says where to read and where to write:
+
+```json title="tsconfig.json"
+{
+  "compilerOptions": {
+    "target": "es2025",
+    "module": "nodenext",
+    "rootDir": "src",
+    "outDir": "dist",
+    "declaration": true,
+    "sourceMap": true,
+    "rewriteRelativeImportExtensions": true
+  },
+  "include": ["src"]
+}
+```
+
+Build and run, with `"type": "module"` in `package.json`:
+
+```bash frame="terminal"
+npx tsc
+node dist/main.js
+```
+
+```text
+5
+```
+
+## What was written
+
+`dist/` holds a `.js`, a `.d.ts` and a `.js.map` for each source file. The import was rewritten, thanks to `rewriteRelativeImportExtensions`:
+
+```js title="dist/main.js"
+import { add } from "./math.js";
+console.log(add(2, 3));
+//# sourceMappingURL=main.js.map
+```
+
+The declaration file carries the types for people who use your JavaScript:
+
+```ts title="dist/math.d.ts"
+export declare function add(a: number, b: number): number;
+```
+
+## rootDir
+
+`rootDir` is the folder whose layout is copied into `outDir`. <Since v="6.0" /> it defaults to the folder of `tsconfig.json`, so leaving it out here is reported:
+
+```text
+tsconfig.json(5,5): error TS5011: The common source directory of 'tsconfig.json' is './src'. The 'rootDir' setting must be explicitly set to this or another path to adjust your output's file layout.
+  Visit https://aka.ms/ts6 for migration information.
+```
+
+## Source maps
+
+A stack trace from `dist/` points at JavaScript lines. Node can translate them with the maps:
+
+```bash frame="terminal"
+node --enable-source-maps dist/main.js
+```
+
+The trace then names `src/math.ts` and its line numbers.
+
+## Errors still emit
+
+By default `tsc` reports type errors **and writes the files anyway**, exiting with code 2. For a release build, stop that:
+
+```bash frame="terminal"
+npx tsc --noEmitOnError
+```
+
+With `"noEmitOnError": true` in the config, nothing is written when there is an error. `noEmit` is the other extreme: check only, never write.
+
+## Watch mode
+
+`--watch` compiles again after each save and keeps running until you press Ctrl+C:
+
+```bash frame="terminal"
+npx tsc --watch --preserveWatchOutput --pretty false
+```
+
+After saving a file with a mistake, the output looks like this:
+
+```text
+09:22:00 AM - File change detected. Starting incremental compilation...
+
+src/w.ts(1,14): error TS2322: Type 'number' is not assignable to type 'string'.
+09:22:00 AM - Found 1 error. Watching for file changes.
+```
+
+## Common pitfalls
+
+- **Committing `dist/`.** Ignore it and build when you need it.
+- **Stale files.** `tsc` does not delete output for a source file you removed. Delete `dist/` first.
+- **Running `node dist/main.js` after editing `src/`** without rebuilding.
+- **Assuming `paths` aliases are rewritten.** `tsc` leaves them as written.
+
+<Exercise title="A version module">
+
+Build a file that exports `version = "1.0.0"` and prints `v1.0.0`. Run the source with Node, then compile it with `--outDir out` and run the result. Expected output: `v1.0.0` both times.
+
+<Solution>
+
+```ts title="ex_bu_version.ts"
+export const version: string = "1.0.0";
+console.log(`v${version}`);
+```
+
+```text
+v1.0.0
+```
+
+`npx tsc --ignoreConfig --outDir out ex_bu_version.ts`, then `node out/ex_bu_version.js`.
+
+</Solution>
+
+</Exercise>
+
+<Exercise title="Read your declarations">
+
+Export an interface `Greeting { to: string }` and `greet(g)`, and print `greet({ to: "Ada" })`. Emit declarations with `--declaration` and check that the interface appears in the `.d.ts`. Expected output: `Hello, Ada`.
+
+<Solution>
+
+```ts title="ex_bu_greet.ts"
+export interface Greeting {
+  to: string;
+}
+
+export function greet({ to }: Greeting): string {
+  return `Hello, ${to}`;
+}
+
+console.log(greet({ to: "Ada" }));
+```
+
+```text
+Hello, Ada
+```
+
+The `.d.ts` keeps `interface Greeting` and the signature of `greet`, with no body.
+
+</Solution>
+
+</Exercise>
+
+<Exercise title="Refuse to emit">
+
+Introduce `const bad: string = 1;` in `ex_bu_version.ts` and compile with `--outDir out`, first without and then with `--noEmitOnError`. Delete `out/` between runs. Expected result: the first run writes `out/ex_bu_version.js` and reports TS2322; the second reports TS2322 and writes nothing.
+
+<Solution>
+
+```bash frame="terminal"
+npx tsc --ignoreConfig --outDir out ex_bu_version.ts
+rm -rf out
+npx tsc --ignoreConfig --outDir out --noEmitOnError ex_bu_version.ts
+ls out
+```
+
+The last command fails because `out` was never created. Remove the bad line afterwards.
+
+</Solution>
+
+</Exercise>
+
+## Recap
+
+- `outDir` and `rootDir` decide the layout; `declaration` and `sourceMap` add files.
+- `tsc` emits despite errors unless `noEmitOnError` is set.
+- `--watch` rebuilds on every save.
+
+This completes the configuration and tooling module.

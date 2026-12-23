@@ -1,0 +1,302 @@
+---
+language: typescript
+level: intermediate
+module: Configuration and tooling
+order: 23
+title: tsconfig in depth
+description: Choose strictness flags one at a time, know the defaults you inherit, and share a base config between projects.
+minVersion: "6.0"
+objectives:
+  - Say what `strict` turns on and which useful checks it leaves off
+  - Fix the errors that `noUncheckedIndexedAccess`, `exactOptionalPropertyTypes` and `noImplicitOverride` report
+  - Share settings with `extends` and see the final result with `--showConfig`
+estimatedMinutes: 35
+fundamentals: []
+---
+
+The [first look at tsconfig](../../beginner/tsconfig-first-look/) gave you a working file. This lesson is about choosing its checks on purpose, because each one decides which bugs the compiler can see.
+
+## What you get without asking
+
+Since TypeScript 6.0, an empty config already means `strict: true`, `target: es2025` and `types: []` ([6.0 release notes](https://www.typescriptlang.org/docs/handbook/release-notes/typescript-6-0.html)). Before 6.0, `strict` was off unless you set it, so state it in any config that older compilers also read.
+
+`strict` is a family of flags. Two of them do most of the work. `noImplicitAny` rejects a parameter whose type cannot be worked out:
+
+```ts title="tc_param.ts"
+export function shout(word) {
+  return word.toUpperCase() + "!";
+}
+```
+```bash frame="terminal"
+npx tsc --noEmit --ignoreConfig --pretty false tc_param.ts
+```
+
+```text
+tc_param.ts(1,23): error TS7006: Parameter 'word' implicitly has an 'any' type.
+```
+`strictNullChecks` keeps `undefined` and `null` visible. `find` may fail to find, so its result needs a check:
+
+```ts title="tc_null.ts"
+const users = [{ id: 1, name: "Ada" }];
+const found = users.find((user) => user.id === 1);
+console.log(found.name);
+export {};
+```
+```bash frame="terminal"
+npx tsc --noEmit --ignoreConfig --pretty false tc_null.ts
+```
+
+```text
+tc_null.ts(3,13): error TS18048: 'found' is possibly 'undefined'.
+```
+Passing `--strict false` silences both, which is how old code bases compile. The rest of the family covers function parameter compatibility, `this`, class fields that are never assigned, and `unknown` [catch variables](../errors-and-catch/).
+
+## Indexed access
+
+`strict` still trusts every array index. This program type-checks, then prints `NaN`:
+
+```ts title="tc_index.ts"
+const scores: number[] = [90, 72];
+const third: number = scores[2];
+console.log(third * 2);
+export {};
+```
+```bash frame="terminal"
+node tc_index.ts
+```
+
+```text
+NaN
+```
+`noUncheckedIndexedAccess` adds `undefined` to what an index gives back:
+
+```bash frame="terminal"
+npx tsc --noEmit --ignoreConfig --pretty false \
+  --noUncheckedIndexedAccess tc_index.ts
+```
+
+```text
+tc_index.ts(2,7): error TS2322: Type 'number | undefined' is not assignable to type 'number'.
+  Type 'undefined' is not assignable to type 'number'.
+```
+The same applies to `Record<string, T>` lookups. Check the value, use `??`, or loop with `for...of`, which needs no index.
+
+## Optional is not the same as undefined
+
+By default `timeout?: number` also accepts `timeout: undefined`. A spread copies that `undefined` over your default:
+
+```ts title="tc_exact.ts"
+type Options = { timeout?: number };
+
+const defaults = { timeout: 100 };
+const mine: Options = { timeout: undefined };
+
+console.log({ ...defaults, ...mine }.timeout);
+export {};
+```
+```bash frame="terminal"
+node tc_exact.ts
+```
+
+```text
+undefined
+```
+With `exactOptionalPropertyTypes`, leaving a property out and setting it to `undefined` become different things:
+
+```bash frame="terminal"
+npx tsc --noEmit --ignoreConfig --pretty false \
+  --exactOptionalPropertyTypes tc_exact.ts
+```
+
+```text
+tc_exact.ts(4,7): error TS2375: Type '{ timeout: undefined; }' is not assignable to type 'Options' with 'exactOptionalPropertyTypes: true'. Consider adding 'undefined' to the types of the target's properties.
+  Types of property 'timeout' are incompatible.
+    Type 'undefined' is not assignable to type 'number'.
+```
+## Accidental and lost overrides
+
+`noImplicitOverride` makes a subclass say when it replaces a method:
+
+```ts title="tc_override.ts"
+class Logger {
+  log(message: string): void {
+    console.log(message);
+  }
+}
+
+class TimedLogger extends Logger {
+  log(message: string): void {
+    super.log(`[12:00] ${message}`);
+  }
+}
+
+new TimedLogger().log("started");
+export {};
+```
+```bash frame="terminal"
+npx tsc --noEmit --ignoreConfig --pretty false \
+  --noImplicitOverride tc_override.ts
+```
+
+```text
+tc_override.ts(8,3): error TS4114: This member must have an 'override' modifier because it overrides a member in the base class 'Logger'.
+```
+Write `override log(...)` and the error goes away. The keyword also protects you later: if the base method is renamed, an `override` with nothing to override is an error even without the flag.
+
+`tsc --init` writes `noUncheckedIndexedAccess` and `exactOptionalPropertyTypes` into new projects, but not `noImplicitOverride`. None of the three is part of `strict`.
+
+## Sharing a config
+
+`extends` copies settings from another file. It may be an array, applied left to right:
+
+```json title="configs/strict.json"
+{
+  "compilerOptions": {
+    "noUncheckedIndexedAccess": true,
+    "noImplicitOverride": true
+  }
+}
+```
+
+The project lists the bases first, and its own settings win over all of them:
+
+```json title="tsconfig.json"
+{
+  "extends": ["./configs/strict.json"],
+  "compilerOptions": { "noEmit": true, "module": "nodenext" },
+  "include": ["${configDir}/src"]
+}
+```
+
+Paths in a base config are relative to the file that contains them, which is wrong for a base that other projects share. `${configDir}` (TypeScript 5.5) stands for the folder of the project that is being compiled, so a shared base can say `"${configDir}/src"` and mean each project's own `src`.
+
+To see what the compiler ends up with, ask it. The output also lists settings implied by the ones you wrote:
+
+```bash frame="terminal"
+npx tsc --showConfig
+```
+
+```text
+{
+    "compilerOptions": {
+        "module": "nodenext",
+        "noEmit": true,
+        "noUncheckedIndexedAccess": true,
+        "noImplicitOverride": true,
+        "moduleResolution": "nodenext",
+        "moduleDetection": "force"
+    },
+    "files": [
+        "./src/app.ts"
+    ],
+    "include": [
+        "/home/you/project/src"
+    ]
+}
+```
+
+## Common pitfalls
+
+- **Turning on every flag at once** in an old project. Enable one, fix its errors, commit, repeat.
+- **Silencing with `!`.** `scores[2]!` removes the error and keeps the bug.
+- **Editing a base and expecting a child to follow.** A setting written in the child overrides the base.
+- **Running `tsc file.ts`** beside a `tsconfig.json`. It is an error (TS5112) unless you pass `--ignoreConfig`.
+
+<Exercise title="Survive an empty array">
+
+Write `lastScore(scores)` that compiles with `noUncheckedIndexedAccess` and returns 0 for an empty list, without `!`. Call it with `[90, 72]` and `[]`. Expected output: `72 0`.
+
+<Solution>
+
+```ts title="ex_tc_index.ts"
+function lastScore(scores: readonly number[]): number {
+  const last = scores.at(-1);
+  return last ?? 0;
+}
+
+console.log(lastScore([90, 72]), lastScore([]));
+export {};
+```
+
+```text
+72 0
+```
+
+`at(-1)` is typed `number | undefined` with or without the flag.
+
+</Solution>
+
+</Exercise>
+
+<Exercise title="Leave it out">
+
+With `exactOptionalPropertyTypes`, write `build(timeout: number | undefined)` that returns `{ retries: 2 }` and adds `timeout` only when there is one. Merge it over `{ timeout: 100, retries: 0 }` for `undefined`, then for 500. Expected output: two objects, with timeouts 100 and 500.
+
+<Solution>
+
+```ts title="ex_tc_exact.ts"
+type Options = { timeout?: number; retries?: number };
+
+function build(timeout: number | undefined): Options {
+  const options: Options = { retries: 2 };
+  if (timeout !== undefined) options.timeout = timeout;
+  return options;
+}
+
+const defaults = { timeout: 100, retries: 0 };
+console.log({ ...defaults, ...build(undefined) });
+console.log({ ...defaults, ...build(500) });
+export {};
+```
+
+```text
+{ timeout: 100, retries: 2 }
+{ timeout: 500, retries: 2 }
+```
+
+</Solution>
+
+</Exercise>
+
+<Exercise title="Mark the overrides">
+
+Write an abstract `Shape` with an abstract `area` and a `describe` method, and a `Square` of side 3 that overrides both so that it compiles with `noImplicitOverride`. Expected output: `a square of area 9`.
+
+<Solution>
+
+```ts title="ex_tc_override.ts"
+abstract class Shape {
+  abstract area(): number;
+  describe(): string {
+    return "a shape";
+  }
+}
+
+class Square extends Shape {
+  override area(): number {
+    return 9;
+  }
+  override describe(): string {
+    return `a square of area ${this.area()}`;
+  }
+}
+
+console.log(new Square().describe());
+export {};
+```
+
+```text
+a square of area 9
+```
+
+</Solution>
+
+</Exercise>
+
+## Recap
+
+- 6.0 turns `strict` on by default; older compilers need it written down.
+- Array indexes, optional properties and overrides have their own flags.
+- `extends` shares settings, and `--showConfig` shows the merged result.
+
+Next: [module resolution](../module-resolution/).

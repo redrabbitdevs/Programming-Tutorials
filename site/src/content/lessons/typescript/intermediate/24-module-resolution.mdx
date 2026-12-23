@@ -1,0 +1,236 @@
+---
+language: typescript
+level: intermediate
+module: Configuration and tooling
+order: 24
+title: module, moduleResolution and package.json
+description: Choose how imports are found, and use the exports and imports fields of package.json in place of path aliases.
+minVersion: "5.7"
+objectives:
+  - Choose between `nodenext`, `bundler` and `preserve`
+  - Define private aliases with `imports` and public entry points with `exports`
+  - Know when `require` can load an ES module
+estimatedMinutes: 35
+fundamentals: []
+---
+
+An import string such as `"./area.ts"` or `"zod"` has to be turned into a file. Node does that at run time, and the compiler must predict it. This lesson builds on [modules in TypeScript](../../beginner/modules-in-typescript/) and on [npm in depth](../../../javascript/intermediate/npm-in-depth/).
+
+## Say who will load the code
+
+`module` sets the module format, and `moduleResolution` sets the lookup rules. Choosing `module` picks a matching `moduleResolution`.
+
+| `module` | Use it for | Extension required in ESM |
+|---|---|---|
+| `nodenext` | code that Node loads | yes |
+| `preserve` | code a bundler reads | no |
+| `node20` <Since v="5.9" /> | behaviour frozen at Node 20 | yes |
+
+`preserve` implies `moduleResolution: bundler`, which accepts `"./sizes"` because bundlers do. Node does not. Take these two files:
+
+```ts title="sizes.ts"
+export const side = 3;
+```
+
+```ts title="app.ts"
+import { side } from "./sizes";
+
+console.log(side);
+```
+
+Under `nodenext` the compiler reports what Node would:
+
+```bash frame="terminal"
+npx tsc --noEmit --ignoreConfig --pretty false --module nodenext app.ts
+```
+
+```text
+app.ts(1,22): error TS2835: Relative import paths need explicit file extensions in ECMAScript imports when '--moduleResolution' is 'node16' or 'nodenext'. Did you mean './sizes.js'?
+```
+
+With `--module preserve` the same file passes, and `node app.ts` then fails with `ERR_MODULE_NOT_FOUND`. Match the setting to the loader. The suggested `.js` is for compiled output; when Node runs your `.ts` files, write `.ts`.
+
+## Private aliases: imports
+
+Old projects used `baseUrl` and `paths` to avoid `../../..`. `baseUrl` is gone in TypeScript 7, and Node never read `paths`. The `imports` field of `package.json` is read by both. Its keys start with `#`:
+
+```json title="package.json"
+{
+  "name": "shapes-kit",
+  "type": "module",
+  "imports": {
+    "#lib/*": "./src/lib/*.ts",
+    "#/*": "./src/*.ts"
+  }
+}
+```
+
+The area function lives in `src/lib/area.ts`:
+
+```ts title="area.ts"
+export function squareArea(side: number): number {
+  return side * side;
+}
+```
+The `.ts` is in the map, so the import leaves it off. Writing `#lib/area.ts` here would fail under `rewriteRelativeImportExtensions` with TS2877, because the compiler only rewrites relative paths. Any file in the package can use the alias, however deep it sits:
+
+```ts title="mr_alias.ts"
+import { squareArea } from "#lib/area";
+
+console.log(squareArea(3));
+```
+```bash frame="terminal"
+node mr_alias.ts
+```
+
+```text
+9
+```
+The shorter `#/` prefix <Since v="6.0" /> needs a newer runtime too: it runs on Node 24.21 and 26, while Node 22.24 rejects it with `ERR_INVALID_MODULE_SPECIFIER`.
+
+```ts title="mr_slash.ts"
+import { unit } from "#/index";
+import { squareArea } from "#/lib/area";
+
+console.log(squareArea(4), unit);
+```
+```bash frame="terminal"
+node mr_slash.ts
+```
+
+```text
+16 cm
+```
+## Public entry points: exports
+
+`exports` lists what other packages may import, and hides everything else:
+
+```json title="package.json (continued)"
+{
+  "exports": {
+    ".": "./src/index.ts",
+    "./area": "./src/lib/area.ts"
+  }
+}
+```
+
+A package with `exports` can also import itself by name, which is a cheap way to test the public surface:
+
+```ts title="mr_self.ts"
+import { squareArea, unit } from "shapes-kit";
+
+console.log(`${squareArea(5)} ${unit}2`);
+```
+```bash frame="terminal"
+node mr_self.ts
+```
+
+```text
+25 cm2
+```
+Pointing `exports` at `.ts` files works inside your own project only. Node refuses to strip types under `node_modules`, so a published package ships JavaScript and `.d.ts` files.
+
+## require and ES modules
+
+CommonJS code can `require` an ES module on current Node, as long as the module has no top-level `await`. Here the module is `mr_math.mjs`:
+
+```js title="mr_math.mjs"
+export function add(a, b) {
+  return a + b;
+}
+```
+The CommonJS file loads it like any other:
+
+```js title="mr_require.cjs"
+const { add } = require("./mr_math.mjs");
+
+console.log(add(2, 3));
+```
+```bash frame="terminal"
+node mr_require.cjs
+```
+
+```text
+5
+```
+The compiler allows this under `nodenext` <Since v="5.8" />; 5.7 reported error TS1471. See [CommonJS awareness](../../../javascript/beginner/commonjs-awareness/) for the format itself.
+
+## Common pitfalls
+
+- **`bundler` for a Node program.** It accepts imports that crash at run time.
+- **`paths` without a runtime equivalent.** The type check passes and Node cannot find the module.
+- **Forgetting `"type": "module"`.** Then `.ts` files are CommonJS; see [modules](../../beginner/modules-in-typescript/).
+- **Adding `exports` to a published package** without listing every path people already import.
+
+<Exercise title="Use the alias">
+
+In the `shapes-kit` package, sum the areas of squares with sides 1, 2 and 3, importing through `#lib/`. Expected output: `14`.
+
+<Solution>
+
+```ts title="ex_mr_subpath.ts"
+import { squareArea } from "#lib/area";
+
+const total = [1, 2, 3].map(squareArea).reduce((a, b) => a + b, 0);
+console.log(total);
+```
+
+```text
+14
+```
+
+</Solution>
+
+</Exercise>
+
+<Exercise title="Import a subpath export">
+
+Print the area of a square with side 12, importing from the public name `shapes-kit/area`. Expected output: `144`.
+
+<Solution>
+
+```ts title="ex_mr_exports.ts"
+import { squareArea } from "shapes-kit/area";
+
+console.log(squareArea(12));
+```
+
+```text
+144
+```
+
+</Solution>
+
+</Exercise>
+
+<Exercise title="List the public names">
+
+Load `shapes-kit` with a [dynamic import](../../../javascript/beginner/json-modules-dynamic-import/) whose name is in a variable, type it with `typeof import("shapes-kit")`, and print its export names, sorted and joined with commas. Expected output: `squareArea,unit`.
+
+<Solution>
+
+```ts title="ex_mr_dynamic.ts"
+const name = "shapes-kit";
+const kit: typeof import("shapes-kit") = await import(name);
+
+console.log(Object.keys(kit).sort().join(","));
+export {};
+```
+
+```text
+squareArea,unit
+```
+
+The compiler cannot follow a variable name, so `typeof import(...)` supplies the type.
+
+</Solution>
+
+</Exercise>
+
+## Recap
+
+- `nodenext` for Node, `preserve` for bundlers.
+- `imports` gives private `#` aliases that Node and `tsc` both understand.
+- `exports` defines the public surface.
+
+Next: [target and lib](../target-and-lib/).

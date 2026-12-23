@@ -1,0 +1,246 @@
+---
+language: typescript
+level: intermediate
+module: TypeScript and JavaScript together
+order: 32
+title: Typing fetch, HTTP and JSON
+description: Type the data that crosses the network, with a validator in place of a cast, and typed node:http handlers.
+minVersion: "5.0"
+objectives:
+  - Type a `node:http` request handler
+  - Say why `response.json()` cannot be trusted
+  - Return a discriminated `Result` from a typed request
+estimatedMinutes: 35
+fundamentals: []
+---
+
+Data from the network has whatever shape the sender chose. This lesson applies [validation at boundaries](../unknown-at-boundaries/) to [HTTP in JavaScript](../../../javascript/intermediate/http-and-fetch/).
+
+## A typed server
+
+`@types/node` gives the handler's parameters their types:
+
+```ts title="hj_server.ts"
+import { createServer } from "node:http";
+import type { IncomingMessage, ServerResponse } from "node:http";
+
+function send(res: ServerResponse, status: number, body: unknown): void {
+  res.writeHead(status, { "content-type": "application/json" });
+  res.end(JSON.stringify(body));
+}
+
+function handle(req: IncomingMessage, res: ServerResponse): void {
+  if (req.method === "GET" && req.url === "/users/1") {
+    return send(res, 200, { id: 1, name: "Ada" });
+  }
+  send(res, 404, { error: "not found" });
+}
+```
+The second part starts listening. `address()` can be a string or `null`, so it is narrowed before reading `port`:
+
+```ts title="hj_server.ts (continued)"
+export async function startServer() {
+  const server = createServer(handle);
+  await new Promise<void>((ok) => server.listen(0, "127.0.0.1", ok));
+  const address = server.address();
+  if (address === null || typeof address === "string") {
+    throw new Error("no port");
+  }
+  return { server, url: `http://127.0.0.1:${address.port}` };
+}
+```
+Port `0` asks the system for any free port. Running this file alone only defines these functions.
+
+## A cast is not a check
+
+`as User` is the tempting way to type a response:
+
+```ts title="hj_unchecked.ts"
+import { startServer } from "./hj_server.ts";
+
+interface User {
+  id: number;
+  name: string;
+}
+
+const { server, url } = await startServer();
+const response = await fetch(`${url}/users/2`);
+const user = (await response.json()) as User;
+
+console.log(response.status, user.name);
+server.close();
+```
+```bash frame="terminal"
+node hj_unchecked.ts
+```
+
+```text
+404 undefined
+```
+The request failed with 404, and the compiler still believes there is a user. `name` is `undefined`, and nothing crashes until later.
+
+What type does `json()` have? With the default `lib`, which includes `dom`, it is `Promise<any>`. With `"lib": ["esnext"]` and Node's types alone, it is `Promise<unknown>`, and the compiler forces you to check. Annotate the result `unknown` yourself and both setups behave the same.
+
+## Check the status, then the shape
+
+Start with the types: the data, and a [discriminated result](../../beginner/discriminated-unions/):
+
+```ts title="hj_typed.ts"
+export type User = { id: number; name: string };
+
+export type Result<T> =
+  | { ok: true; value: T }
+  | { ok: false; error: string };
+```
+A [type predicate](../type-predicates/) checks the shape:
+
+```ts title="hj_typed.ts (continued)"
+export function isUser(data: unknown): data is User {
+  return typeof data === "object" && data !== null &&
+    "id" in data && typeof data.id === "number" &&
+    "name" in data && typeof data.name === "string";
+}
+```
+The request function handles each way of failing. `fetch` does not throw for a 404, so test `response.ok`:
+
+```ts title="hj_typed.ts (continued)"
+export async function getUser(url: string): Promise<Result<User>> {
+  const response = await fetch(url);
+  if (!response.ok) return { ok: false, error: `HTTP ${response.status}` };
+  const data: unknown = await response.json();
+  if (!isUser(data)) return { ok: false, error: "bad shape" };
+  return { ok: true, value: data };
+}
+```
+Call it for a user who exists and one who does not:
+
+```ts title="hj_demo.ts"
+import { startServer } from "./hj_server.ts";
+import { getUser } from "./hj_typed.ts";
+
+const { server, url } = await startServer();
+console.log(await getUser(`${url}/users/1`));
+console.log(await getUser(`${url}/users/2`));
+server.close();
+```
+```bash frame="terminal"
+node hj_demo.ts
+```
+
+```text
+{ ok: true, value: { id: 1, name: 'Ada' } }
+{ ok: false, error: 'HTTP 404' }
+```
+The caller must test `ok` before reading `value`. Network failures still reject the promise; the project in the next lesson folds them into the `Result`.
+
+## Common pitfalls
+
+- **`as T` on a response.** It changes the compiler's mind, not the data.
+- **Reading `json()` before checking `ok`.** Error pages are often not JSON.
+- **Forgetting `server.close()`.** The process keeps running.
+- **Validating a few fields only** and typing the whole object.
+
+<Exercise title="A missing route">
+
+Request `/missing` from the server and print the status with the `content-type` header. Expected output: `404 application/json`.
+
+<Solution>
+
+```ts title="ex_hj_status.ts"
+import { startServer } from "./hj_server.ts";
+
+const { server, url } = await startServer();
+const response = await fetch(`${url}/missing`);
+const type = response.headers.get("content-type") ?? "none";
+console.log(response.status, type);
+server.close();
+export {};
+```
+
+```text
+404 application/json
+```
+
+`headers.get` returns `string | null`, hence the `??`.
+
+</Solution>
+
+</Exercise>
+
+<Exercise title="Validate a list">
+
+Write `parseUsers(data: unknown)` that returns the names joined by commas, or `"invalid"`. Try two good users and one with a string id. Expected output: `Ada,Alan`, then `invalid`.
+
+<Solution>
+
+```ts title="ex_hj_list.ts"
+import { isUser } from "./hj_typed.ts";
+
+function parseUsers(data: unknown): string {
+  if (!Array.isArray(data) || !data.every(isUser)) return "invalid";
+  return data.map((user) => user.name).join(",");
+}
+
+console.log(parseUsers([{ id: 1, name: "Ada" }, { id: 2, name: "Alan" }]));
+console.log(parseUsers([{ id: "1", name: "Ada" }]));
+```
+
+```text
+Ada,Alan
+invalid
+```
+
+`every` with a type predicate narrows the array to `User[]`.
+
+</Solution>
+
+</Exercise>
+
+<Exercise title="Check a request body">
+
+Write a server that reads a POST body and answers 201 when it is an object with a `name`, else 400. Send `{"name":"Ada"}` and `{}`, and print both statuses. Expected output: `201`, then `400`.
+
+<Solution>
+
+```ts title="ex_hj_post.ts"
+import { createServer } from "node:http";
+import { text } from "node:stream/consumers";
+
+const server = createServer(async (req, res) => {
+  const data: unknown = JSON.parse(await text(req));
+  const ok = typeof data === "object" && data !== null && "name" in data;
+  res.writeHead(ok ? 201 : 400).end();
+});
+await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
+const address = server.address();
+const port = typeof address === "object" ? address?.port : 0;
+
+for (const body of [{ name: "Ada" }, {}]) {
+  const response = await fetch(`http://127.0.0.1:${port}`, {
+    method: "POST",
+    body: JSON.stringify(body),
+  });
+  console.log(response.status);
+}
+server.close();
+export {};
+```
+
+```text
+201
+400
+```
+
+`text` from `node:stream/consumers` collects the request stream into a string.
+
+</Solution>
+
+</Exercise>
+
+## Recap
+
+- Type handlers with `IncomingMessage` and `ServerResponse`.
+- Treat `json()` as `unknown` and validate it.
+- Check `response.ok`, and return a `Result`.
+
+Next: [the typed API client project](../project-typed-api-client/).
