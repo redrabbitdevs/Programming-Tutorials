@@ -1,0 +1,301 @@
+---
+language: typescript
+level: intermediate
+module: Generics
+order: 7
+title: Type predicates and assertion functions
+description: Teach the compiler your own checks with x is T and asserts, and see when it works out a predicate by itself.
+minVersion: "5.5"
+objectives:
+  - Write a type guard that returns `value is T`
+  - Filter arrays with inferred type predicates
+  - Write an assertion function with `asserts`
+estimatedMinutes: 35
+fundamentals: []
+---
+
+The compiler narrows on `typeof`, `in` and `instanceof`, as in [narrowing basics](../../beginner/narrowing-basics/) and [in and instanceof](../../beginner/in-instanceof-narrowing/). Move such a check into a function and the narrowing can be lost. A **type predicate** is a return type that carries it back to the caller.
+
+## A check that does not narrow
+
+```ts title="tp_lost.ts"
+type Fish = { swim: () => string };
+
+function isFish(pet: object): boolean {
+  return "swim" in pet;
+}
+
+function move(pet: object): string {
+  return isFish(pet) ? pet.swim() : "walks";
+}
+```
+
+`isFish` only promises a `boolean`.
+
+```bash frame="terminal"
+npx tsc --noEmit --ignoreConfig --pretty false tp_lost.ts
+```
+
+```text
+tp_lost.ts(8,28): error TS2339: Property 'swim' does not exist on type 'object'.
+```
+
+## value is T
+
+Replace `boolean` with `pet is Fish`. The function still returns `true` or `false`, and `true` now means the argument is a `Fish`.
+
+```ts title="tp_guard.ts"
+type Fish = { swim: () => string };
+
+function isFish(pet: object): pet is Fish {
+  return "swim" in pet && typeof pet.swim === "function";
+}
+
+function move(pet: object): string {
+  return isFish(pet) ? pet.swim() : "walks";
+}
+
+console.log(move({ swim: () => "splash" }));
+console.log(move({ swim: "no" }));
+```
+
+A function like this is called a **type guard**.
+
+```bash frame="terminal"
+node tp_guard.ts
+```
+
+```text
+splash
+walks
+```
+
+**The compiler does not check that your test proves the claim.** A guard that returns `true` for the wrong values compiles without complaint and crashes later. The `false` answer is trusted too: given `Fish | Bird`, the `else` branch is typed `Bird`. So return `true` for every `Fish` and for nothing else.
+
+## Guards are ordinary values
+
+You can pass a guard to `filter`, whose result then has the narrowed type. A generic guard works for any element type. Here `NonNullable<T>` is `T` without `null` and `undefined`.
+
+```ts title="tp_defined.ts"
+function isDefined<T>(value: T): value is NonNullable<T> {
+  return value !== null && value !== undefined;
+}
+
+const input = [3, null, 0, undefined, 8];
+const numbers = input.filter(isDefined);
+
+console.log(numbers.map((n) => n.toFixed(1)));
+```
+
+`numbers` is `number[]`, and the `0` is kept.
+
+```bash frame="terminal"
+node tp_defined.ts
+```
+
+```text
+[ '3.0', '0.0', '8.0' ]
+```
+
+## Inferred predicates
+
+You often need not write the predicate at all. When a function has no return annotation, never changes its parameter, and returns a boolean that is true exactly for one type, the compiler infers the predicate ([TypeScript 5.5 release notes](https://www.typescriptlang.org/docs/handbook/release-notes/typescript-5-5.html)).
+
+```ts title="tp_inferred.ts"
+const input = [3, null, 0, 8];
+const numbers = input.filter((n) => n !== null);
+
+console.log(numbers.map((n) => n.toFixed(1)));
+```
+
+Before 5.5, `numbers` was `(number | null)[]` and the last line was an error.
+
+```bash frame="terminal"
+node tp_inferred.ts
+```
+
+```text
+[ '3.0', '0.0', '8.0' ]
+```
+
+A truthiness test is different. `(n) => !!n` is `false` for `0` as well as `null`, so `false` does not mean "not a number". No predicate is inferred:
+
+```ts title="tp_truthy.ts"
+const input = [3, null, 0, 8];
+const numbers = input.filter((n) => !!n);
+
+console.log(numbers.map((n) => n.toFixed(1)));
+```
+
+The element type stays `number | null`.
+
+```bash frame="terminal"
+npx tsc --noEmit --ignoreConfig --pretty false tp_truthy.ts
+```
+
+```text
+tp_truthy.ts(4,32): error TS18047: 'n' is possibly 'null'.
+```
+
+## Assertion functions
+
+An **assertion function** returns nothing. It either throws, or the compiler may assume its claim from that line on. Write `asserts value is T`, or `asserts condition` for any expression.
+
+```ts title="tp_asserts.ts"
+function assertString(value: unknown): asserts value is string {
+  if (typeof value !== "string") {
+    throw new TypeError("not a string");
+  }
+}
+
+function shout(value: unknown): string {
+  assertString(value);
+  return value.toUpperCase();
+}
+
+console.log(shout("hi"));
+```
+
+No `if` is needed after the call.
+
+```bash frame="terminal"
+node tp_asserts.ts
+```
+
+```text
+HI
+```
+
+Call assertion functions by a name with a declared type. A `function` declaration is fine. An arrow stored in a `const` without its own type annotation reports error TS2775 at the call.
+
+## Symbol.hasInstance
+
+`instanceof` can be customised with a static method named by the [well-known symbol](../../../javascript/intermediate/symbols/) `Symbol.hasInstance`. If that method is a type guard, `instanceof` narrows to its type.
+
+```ts title="tp_has_instance.ts"
+class Sized {
+  static [Symbol.hasInstance](value: unknown): value is { size: number } {
+    return typeof value === "object" && value !== null && "size" in value;
+  }
+}
+
+function sizeOf(value: object): number {
+  return value instanceof Sized ? value.size : -1;
+}
+
+console.log(sizeOf(new Set([1, 2])), sizeOf([1, 2]));
+```
+
+Nothing was ever constructed with `Sized`: the method alone decides. Treat this as something to recognise when reading code, because a plain guard is clearer.
+
+```bash frame="terminal"
+node tp_has_instance.ts
+```
+
+```text
+2 -1
+```
+
+## Common pitfalls
+
+- **A guard that checks too little.** Testing that `swim` exists does not show it is a function.
+- **Annotating `: boolean`.** It switches inference off.
+- **Forgetting that `false` narrows too.** `isBigNumber(x): x is number` returning `false` for `1` tells the compiler `1` is not a number.
+
+<Exercise title="Guard a user">
+
+Write `isUser(value: unknown): value is { name: string }`. Test `{ name: "Ada" }` and `{ name: 5 }`, printing the name or `invalid`. Expected output: `Ada`, then `invalid`.
+
+<Solution>
+
+```ts title="ex_is_user.ts"
+function isUser(value: unknown): value is { name: string } {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    "name" in value &&
+    typeof value.name === "string"
+  );
+}
+
+for (const data of [{ name: "Ada" }, { name: 5 }]) {
+  console.log(isUser(data) ? data.name : "invalid");
+}
+```
+
+```text
+Ada
+invalid
+```
+
+Each line of the check is needed to justify the claim.
+
+</Solution>
+
+</Exercise>
+
+<Exercise title="Keep only the strings">
+
+From `["a", 1, "b", true]`, use `filter` with an arrow function (no written predicate) to get the strings, and print them joined with `-`. Expected output: `a-b`.
+
+<Solution>
+
+```ts title="ex_strings.ts"
+const mixed = ["a", 1, "b", true];
+const words: string[] = mixed.filter((item) => typeof item === "string");
+console.log(words.join("-"));
+```
+
+```text
+a-b
+```
+
+The annotation on `words` proves that the predicate was inferred.
+
+</Solution>
+
+</Exercise>
+
+<Exercise title="Assert a value is present">
+
+Write `assertPresent<T>(value: T): asserts value is NonNullable<T>`. Look up `"a"` in a `Map`, assert it, and print double the value. Then assert a missing key inside `try` and print the error message `missing value`. Expected output: `4`, then `missing value`.
+
+<Solution>
+
+```ts title="ex_present.ts"
+function assertPresent<T>(value: T): asserts value is NonNullable<T> {
+  if (value === null || value === undefined) {
+    throw new Error("missing value");
+  }
+}
+
+const stock = new Map([["a", 2]]);
+const a = stock.get("a");
+assertPresent(a);
+console.log(a * 2);
+
+try {
+  assertPresent(stock.get("z"));
+} catch (error) {
+  console.log(error instanceof Error ? error.message : error);
+}
+```
+
+```text
+4
+missing value
+```
+
+Unlike `!`, the assertion really checks at run time.
+
+</Solution>
+
+</Exercise>
+
+## Recap
+
+- `value is T` turns a boolean function into a narrowing one. The compiler takes your word for it.
+- Simple guards are inferred, which makes `filter` precise.
+- `asserts value is T` narrows everything after the call, or throws.
+
+Next: the type operators, starting with `keyof` and `typeof`.

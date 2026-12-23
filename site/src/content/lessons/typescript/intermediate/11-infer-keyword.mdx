@@ -1,0 +1,232 @@
+---
+language: typescript
+level: intermediate
+module: Type operators
+order: 11
+title: infer
+description: Capture part of a type inside a conditional type, and rebuild ReturnType, Parameters and Awaited.
+minVersion: "5.0"
+objectives:
+  - Capture a type with `infer`
+  - Rebuild `ReturnType`, `Parameters` and `Awaited`
+  - Restrict what `infer` accepts
+estimatedMinutes: 35
+fundamentals: []
+---
+
+Indexed access reaches parts of a type that have names. Some parts do not: what a function returns, what a promise resolves to. Inside a [conditional type](../conditional-types/), `infer X` means "whatever is in this spot, call it `X`".
+
+## Capturing a part
+
+```ts title="in_element.ts"
+type ElementOf<T> = T extends (infer Item)[] ? Item : never;
+
+const n: ElementOf<number[]> = 1;
+const s: ElementOf<string[][]> = ["a"];
+
+console.log(n, s);
+```
+
+The compiler matches `T` against the pattern `(infer Item)[]`. If it fits, `Item` is what stood there. `ElementOf<string[][]>` removes one layer, leaving `string[]`.
+
+```bash frame="terminal"
+node in_element.ts
+```
+
+```text
+1 [ 'a' ]
+```
+
+## Return types and parameters
+
+A function type pattern can capture the return type, or the whole parameter list.
+
+```ts title="in_function.ts"
+type Returns<F> = F extends (...args: never[]) => infer R ? R : never;
+type Params<F> = F extends (...args: infer P) => unknown ? P : never;
+
+function makeUser(name: string, age: number) {
+  return { name, age };
+}
+
+type User = Returns<typeof makeUser>;
+const args: Params<typeof makeUser> = ["Ada", 36];
+const user: User = makeUser(...args);
+
+console.log(user);
+```
+
+`never[]` for the parameters means "any parameter list", since every function accepts being called with no possible values. `User` comes straight from the function, so it cannot drift.
+
+```bash frame="terminal"
+node in_function.ts
+```
+
+```text
+{ name: 'Ada', age: 36 }
+```
+
+The built-in `ReturnType<F>` and `Parameters<F>` work this way, so use them in real code.
+
+## Unwrapping promises
+
+`Awaited` unwraps repeatedly, so the type refers to itself.
+
+```ts title="in_awaited.ts"
+type Unwrap<T> = T extends Promise<infer V> ? Unwrap<V> : T;
+
+async function load() {
+  return { id: 1 };
+}
+
+type Loaded = Unwrap<ReturnType<typeof load>>;
+
+const value: Loaded = await load();
+console.log(value.id);
+export {};
+```
+
+`ReturnType<typeof load>` is `Promise<{ id: number }>`, and `Unwrap` peels it off. The empty `export {}` marks the file as a module, which top-level `await` requires. The built-in `Awaited` also handles other objects with a `then` method.
+
+```bash frame="terminal"
+node in_awaited.ts
+```
+
+```text
+1
+```
+
+## Restricting infer
+
+`infer X extends string` matches only when the captured type is a string, and `X` is then known to be one.
+
+```ts title="in_constraint.ts"
+type FirstString<T> =
+  T extends [infer Head extends string, ...unknown[]] ? Head : never;
+
+const ok: FirstString<["id", 2]> = "id";
+const no: FirstString<[2, "id"]> = "id";
+
+console.log(ok, no);
+```
+
+The pattern `[infer Head, ...unknown[]]` takes the first element of a tuple. In the second case it is `2`, so the result is `never`.
+
+```bash frame="terminal"
+npx tsc --noEmit --ignoreConfig --pretty false in_constraint.ts
+```
+
+```text
+in_constraint.ts(5,7): error TS2322: Type '"id"' is not assignable to type 'never'.
+```
+
+## Inside a template
+
+`infer` also works inside a string pattern, which the [template literal lesson](../template-literal-types/) develops.
+
+```ts title="in_template.ts"
+type ToNumber<S> =
+  S extends `${infer N extends number}` ? N : never;
+
+const port: ToNumber<"8080"> = 8080;
+console.log(port);
+```
+
+The constraint turns the text `"8080"` into the number literal `8080`.
+
+```bash frame="terminal"
+node in_template.ts
+```
+
+```text
+8080
+```
+
+## Common pitfalls
+
+- **Using `infer` outside `extends`.** It is only allowed in the pattern of a conditional type.
+- **Reaching for your own helper.** `ReturnType`, `Parameters` and `Awaited` exist already.
+- **Overloaded functions.** `infer` sees only the last signature.
+
+<Exercise title="The value in a box">
+
+Write `Unbox<T>` that gives `V` for `{ value: V }` and `never` otherwise. Assign a number to `Unbox<{ value: number }>` and print it. Expected output: `5`.
+
+<Solution>
+
+```ts title="ex_unbox.ts"
+type Unbox<T> = T extends { value: infer V } ? V : never;
+
+const n: Unbox<{ value: number }> = 5;
+console.log(n);
+```
+
+```text
+5
+```
+
+The pattern can be any type shape, including an object.
+
+</Solution>
+
+</Exercise>
+
+<Exercise title="A logged call">
+
+Write `logged<A extends unknown[], R>(fn: (...args: A) => R)` returning a function with the same signature that prints the arguments first. Wrap `add(a, b)` and print `add(2, 3)`. Expected output: `[ 2, 3 ]`, then `5`.
+
+<Solution>
+
+```ts title="ex_logged.ts"
+function logged<A extends unknown[], R>(fn: (...args: A) => R) {
+  return (...args: A): R => {
+    console.log(args);
+    return fn(...args);
+  };
+}
+
+const add = logged((a: number, b: number) => a + b);
+console.log(add(2, 3));
+```
+
+```text
+[ 2, 3 ]
+5
+```
+
+In a function, ordinary type parameters capture the same parts that `infer` does in a type.
+
+</Solution>
+
+</Exercise>
+
+<Exercise title="The last element">
+
+Write `Last<T>` for tuples using `[...unknown[], infer L]`. Apply it to `[1, 2, "z"]`, assign the result and print it. Expected output: `z`.
+
+<Solution>
+
+```ts title="ex_last_type.ts"
+type Last<T> = T extends [...unknown[], infer L] ? L : never;
+
+const end: Last<[1, 2, "z"]> = "z";
+console.log(end);
+```
+
+```text
+z
+```
+
+A rest element can come first in a tuple pattern.
+
+</Solution>
+
+</Exercise>
+
+## Recap
+
+- `infer X` names a part of the type being matched.
+- It can capture elements, returns, parameters and promised values.
+- `infer X extends C` matches only types that fit `C`.
+
+Next: mapped types, which transform every property.

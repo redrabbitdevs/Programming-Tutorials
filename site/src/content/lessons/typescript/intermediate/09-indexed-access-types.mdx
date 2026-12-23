@@ -1,0 +1,273 @@
+---
+language: typescript
+level: intermediate
+module: Type operators
+order: 9
+title: Indexed access types
+description: Look up the type of a property or an array element inside another type, instead of writing it again.
+minVersion: "5.0"
+objectives:
+  - Read a property's type with `T["key"]`
+  - Get an element type with `T[number]`
+  - Turn an `as const` array into a union type
+estimatedMinutes: 30
+fundamentals: []
+---
+
+A type often contains another type you need by itself: the items in an API response, the role field of a user. **Indexed access** looks it up, using the square brackets you know from values. It follows on from [keyof and typeof](../keyof-typeof/).
+
+## A property's type
+
+Write the type, then the property name as a type in brackets.
+
+```ts title="ia_property.ts"
+type User = {
+  id: number;
+  role: "admin" | "member";
+  address: { city: string; zip: string };
+};
+
+const role: User["role"] = "admin";
+const city: User["address"]["city"] = "Cork";
+const either: User["id" | "role"] = 7;
+
+console.log(role, city, either);
+```
+
+`User["role"]` is the union `"admin" | "member"`. Lookups chain, and a union of names gives a union of their types, here `number | "admin" | "member"`.
+
+```bash frame="terminal"
+node ia_property.ts
+```
+
+```text
+admin Cork 7
+```
+
+A name that does not exist is an error, so a renamed property cannot go unnoticed:
+
+```ts title="ia_wrong.ts"
+type User = { id: number; role: "admin" | "member" };
+
+const role: User["roles"] = "admin";
+console.log(role);
+```
+
+The dot form `User.role` does not work for types. Use brackets.
+
+```bash frame="terminal"
+npx tsc --noEmit --ignoreConfig --pretty false ia_wrong.ts
+```
+
+```text
+ia_wrong.ts(3,18): error TS2339: Property 'roles' does not exist on type 'User'.
+```
+
+## Element types with number
+
+Arrays are indexed by numbers, so `T[number]` is "the type at any numeric index": the element type.
+
+```ts title="ia_element.ts"
+type OrderPage = {
+  total: number;
+  items: { sku: string; price: number }[];
+};
+
+type Item = OrderPage["items"][number];
+
+function label(item: Item): string {
+  return `${item.sku}: ${item.price.toFixed(2)}`;
+}
+
+console.log(label({ sku: "A1", price: 9.5 }));
+```
+
+`Item` was never written out, yet it stays in step with `OrderPage`.
+
+```bash frame="terminal"
+node ia_element.ts
+```
+
+```text
+A1: 9.50
+```
+
+## From a list of values to a union
+
+Combine `as const`, `typeof` and `[number]`. The array exists at run time, for loops and menus, and the union exists for the compiler.
+
+```ts title="ia_list.ts"
+const colors = ["red", "green", "blue"] as const;
+
+type Color = (typeof colors)[number];
+
+function paint(color: Color): string {
+  return `painting ${color}`;
+}
+
+for (const color of colors) {
+  console.log(paint(color));
+}
+```
+
+The parentheses matter: they make `typeof colors` happen first, then the lookup. This is the technique the [erasable syntax lesson](../../beginner/erasable-syntax/) promised.
+
+```bash frame="terminal"
+node ia_list.ts
+```
+
+```text
+painting red
+painting green
+painting blue
+```
+
+Without `as const` the array is `string[]` and `Color` would be `string`, which accepts anything.
+
+## Tuples
+
+A tuple can be indexed by position, and each position keeps its own type.
+
+```ts title="ia_tuple.ts"
+type Row = [id: number, name: string, active: boolean];
+
+const label: Row[1] = "Ada";
+const cell: Row[number] = true;
+const count: Row["length"] = 3;
+
+console.log(label, cell, count);
+```
+
+`Row[number]` is `number | string | boolean`, and the length of a fixed tuple is the literal `3`.
+
+```bash frame="terminal"
+node ia_tuple.ts
+```
+
+```text
+Ada true 3
+```
+
+## Indexed access with generics
+
+`T[K]`, which you used in [constraints](../generic-constraints/), is the same operator with type parameters.
+
+```ts title="ia_generic.ts"
+function values<T, K extends keyof T>(rows: T[], key: K): T[K][] {
+  return rows.map((row) => row[key]);
+}
+
+const rows = [{ city: "Oslo", temperature: -3 }];
+const temperatures: number[] = values(rows, "temperature");
+
+console.log(temperatures);
+```
+
+The return type follows the key you pass.
+
+```bash frame="terminal"
+node ia_generic.ts
+```
+
+```text
+[ -3 ]
+```
+
+## Common pitfalls
+
+- **Using a value as an index type.** `User[key]` fails when `key` is a `const` variable. Write `User[typeof key]`.
+- **Dropping the parentheses.** `typeof colors[number]` happens to parse the same way, but `(typeof colors)[number]` says what you mean.
+- **Indexing an optional property.** If `tags?: string[]`, then `T["tags"]` includes `undefined`, and `[number]` on it fails. Use `NonNullable<T["tags"]>[number]`.
+
+<Exercise title="The element of a response">
+
+Given `type Page = { results: { title: string }[] }`, derive `Result` and write `titles(page: Page)` returning the titles. Print them for two results `A` and `B`. Expected output: `[ 'A', 'B' ]`.
+
+<Solution>
+
+```ts title="ex_titles.ts"
+type Page = { results: { title: string }[] };
+type Result = Page["results"][number];
+
+function titles(page: Page): Result["title"][] {
+  return page.results.map((result) => result.title);
+}
+
+console.log(titles({ results: [{ title: "A" }, { title: "B" }] }));
+```
+
+```text
+[ 'A', 'B' ]
+```
+
+The return type comes from the same source as the data.
+
+</Solution>
+
+</Exercise>
+
+<Exercise title="Days of the week">
+
+Declare `const weekend = ["sat", "sun"] as const`, derive `Day`, and write `isWeekend(text: string): text is Day`. Test `"sun"` and `"mon"`. Expected output: `true`, then `false`.
+
+<Solution>
+
+```ts title="ex_weekend.ts"
+const weekend = ["sat", "sun"] as const;
+type Day = (typeof weekend)[number];
+
+function isWeekend(text: string): text is Day {
+  return weekend.some((day) => day === text);
+}
+
+console.log(isWeekend("sun"));
+console.log(isWeekend("mon"));
+```
+
+```text
+true
+false
+```
+
+`some` with `===` accepts any string. `weekend.includes(text)` is rejected, because `includes` expects a `Day`.
+
+</Solution>
+
+</Exercise>
+
+<Exercise title="An optional list">
+
+With `type Post = { tags?: string[] }`, derive `Tag` and write `firstTag(post: Post): Tag | "none"`. Call it with `{ tags: ["ts"] }` and `{}`. Expected output: `ts`, then `none`.
+
+<Solution>
+
+```ts title="ex_tags.ts"
+type Post = { tags?: string[] };
+type Tag = NonNullable<Post["tags"]>[number];
+
+function firstTag(post: Post): Tag | "none" {
+  return post.tags?.[0] ?? "none";
+}
+
+console.log(firstTag({ tags: ["ts"] }));
+console.log(firstTag({}));
+```
+
+```text
+ts
+none
+```
+
+`NonNullable` removes `undefined` before the lookup.
+
+</Solution>
+
+</Exercise>
+
+## Recap
+
+- `T["key"]` is a property's type, and a union of keys gives a union.
+- `T[number]` is the element type of an array or tuple.
+- `(typeof list)[number]` turns an `as const` list into a union.
+
+Next: conditional types, which choose between types.

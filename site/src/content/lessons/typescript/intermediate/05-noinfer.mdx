@@ -1,0 +1,277 @@
+---
+language: typescript
+level: intermediate
+module: Generics
+order: 5
+title: Controlling inference with NoInfer
+description: Choose which arguments decide a type parameter, so a wrong value is rejected instead of widening the type.
+minVersion: "5.4"
+objectives:
+  - Explain how several arguments feed one type parameter
+  - Use `NoInfer<T>` so that one argument is checked and not inferred from
+  - Understand how callbacks are inferred from their neighbours
+estimatedMinutes: 30
+fundamentals: []
+---
+
+Every place a type parameter appears in the parameters is a source the compiler can infer it from. Usually that helps. Sometimes one argument should set the type and another should only be checked against it. `NoInfer<T>` says which is which. It was added in [TypeScript 5.4](https://www.typescriptlang.org/docs/handbook/release-notes/typescript-5-4.html). This lesson builds on [constraints](../generic-constraints/).
+
+## The problem
+
+A light starts in one of the listed states. A start state that is not listed should be an error.
+
+```ts title="ni_loose.ts"
+function createLight<S extends string>(states: S[], start: S): S {
+  return start;
+}
+
+console.log(createLight(["red", "green"], "blue"));
+```
+
+It compiles. Check it:
+
+```bash frame="terminal"
+npx tsc --noEmit --ignoreConfig --pretty false ni_loose.ts && echo "no errors"
+```
+
+```text
+no errors
+```
+
+The compiler looked at both arguments and concluded that `S` is `"red" | "green" | "blue"`. That satisfies everything, so the typo passes.
+
+## NoInfer
+
+Wrap the parameter that should not take part. `NoInfer<S>` is the same type as `S`, but the compiler does not use that position to work out `S`.
+
+```ts title="ni_strict.ts"
+function createLight<S extends string>(
+  states: S[],
+  start: NoInfer<S>,
+): S {
+  return start;
+}
+
+console.log(createLight(["red", "green"], "blue"));
+```
+
+Now only `states` decides `S`.
+
+```bash frame="terminal"
+npx tsc --noEmit --ignoreConfig --pretty false ni_strict.ts
+```
+
+```text
+ni_strict.ts(8,43): error TS2345: Argument of type '"blue"' is not assignable to parameter of type '"green" | "red"'.
+```
+
+A valid start state still works as before.
+
+```ts title="ni_ok.ts"
+function createLight<S extends string>(
+  states: S[],
+  start: NoInfer<S>,
+): S {
+  return start;
+}
+
+console.log(createLight(["red", "green"], "green"));
+```
+
+```bash frame="terminal"
+node ni_ok.ts
+```
+
+```text
+green
+```
+
+## Defaults and fallbacks
+
+The same shape appears whenever one argument is a fallback for another.
+
+```ts title="ni_fallback.ts"
+function pickColor<C extends string>(
+  allowed: C[],
+  wanted: string,
+  fallback: NoInfer<C>,
+): C {
+  return allowed.find((color) => color === wanted) ?? fallback;
+}
+
+console.log(pickColor(["red", "blue"], "blue", "red"));
+console.log(pickColor(["red", "blue"], "teal", "red"));
+```
+
+`wanted` is plain `string`, since any text may come in. `fallback` must be one of the allowed colours.
+
+```bash frame="terminal"
+node ni_fallback.ts
+```
+
+```text
+blue
+red
+```
+
+## Callbacks infer from their neighbours
+
+Inference also flows the other way: a type found in one property gives a callback in another its parameter type. A function whose parameters need that help is called **context-sensitive**, and the compiler looks at it after the arguments that do not need help.
+
+```ts title="ni_context.ts"
+function transform<T>(options: {
+  make: () => T;
+  use: (value: T) => void;
+}): void {
+  options.use(options.make());
+}
+
+transform({
+  use: (value) => console.log(value.toFixed(2)),
+  make: () => 3,
+});
+```
+
+`use` is written first, but `value` is still a `number`, because `make` needs no help and is read first.
+
+```bash frame="terminal"
+node ni_context.ts
+```
+
+```text
+3.00
+```
+
+## Method syntax
+
+The same object can be written with methods, `use(value) { ... }`. A method has its own `this`, so older compilers treated every method with an unannotated context as context-sensitive, and then order mattered. <Since v="6.0" /> a method that never uses `this` is inferred like an arrow function ([TypeScript 6.0 release notes](https://www.typescriptlang.org/docs/handbook/release-notes/typescript-6-0.html)).
+
+```ts title="ni_method.ts"
+function transform<T>(options: {
+  make(): T;
+  use(value: T): void;
+}): void {
+  options.use(options.make());
+}
+
+transform({
+  use(value) {
+    console.log(value.toFixed(2));
+  },
+  make() {
+    return 3;
+  },
+});
+```
+
+Here `use` comes first. On 5.9 this reports that `value` is `unknown`. On 6.0 and 7.0 it compiles.
+
+```bash frame="terminal"
+node ni_method.ts
+```
+
+```text
+3.00
+```
+
+## Common pitfalls
+
+- **Wrapping every occurrence.** If all uses of `T` are inside `NoInfer`, nothing is left to infer from and you get the constraint or `unknown`.
+- **Using `NoInfer` to validate data.** It is a compile-time rule about your own code. It checks nothing at run time.
+- **Reaching for a second parameter.** `<S, D extends S>` also works, but `NoInfer<S>` states the intent directly.
+
+<Exercise title="A guarded setting">
+
+Write `choose<T extends string>(options: T[], current: NoInfer<T>): number` returning the index of `current`. Print the index of `"m"` in `["s", "m", "l"]`. Expected output: `1`.
+
+<Solution>
+
+```ts title="ex_choose.ts"
+function choose<T extends string>(
+  options: T[],
+  current: NoInfer<T>,
+): number {
+  return options.indexOf(current);
+}
+
+console.log(choose(["s", "m", "l"], "m"));
+```
+
+```text
+1
+```
+
+Passing `"xl"` is a compile error.
+
+</Solution>
+
+</Exercise>
+
+<Exercise title="Transitions of a state machine">
+
+Write `createMachine<S extends string>` taking `{ states: S[]; initial: NoInfer<S>; next: Record<NoInfer<S>, NoInfer<S>> }`, and return the state after `initial`. Use states `on` and `off`, starting at `off`. Expected output: `on`.
+
+<Solution>
+
+```ts title="ex_machine.ts"
+function createMachine<S extends string>(machine: {
+  states: S[];
+  initial: NoInfer<S>;
+  next: Record<NoInfer<S>, NoInfer<S>>;
+}): S {
+  return machine.next[machine.initial];
+}
+
+console.log(
+  createMachine({
+    states: ["on", "off"],
+    initial: "off",
+    next: { on: "off", off: "on" },
+  }),
+);
+```
+
+```text
+on
+```
+
+`states` is the single source of truth. A missing or unknown state in `next` is an error.
+
+</Solution>
+
+</Exercise>
+
+<Exercise title="First or default">
+
+Write `firstOr<T>(items: T[], otherwise: NoInfer<T>): T`. Call it with `[10, 20]` and `0`, then with an empty `number[]` and `-1`. Expected output: `10`, then `-1`.
+
+<Solution>
+
+```ts title="ex_first_or.ts"
+function firstOr<T>(items: T[], otherwise: NoInfer<T>): T {
+  return items.length > 0 ? items[0] : otherwise;
+}
+
+const none: number[] = [];
+console.log(firstOr([10, 20], 0));
+console.log(firstOr(none, -1));
+```
+
+```text
+10
+-1
+```
+
+`firstOr([10, 20], "zero")` would be rejected rather than producing `number | string`.
+
+</Solution>
+
+</Exercise>
+
+## Recap
+
+- Each use of `T` in the parameters is a place to infer from.
+- `NoInfer<T>` keeps the type and removes that place.
+- Context-sensitive callbacks are typed from the other arguments. <Since v="6.0" /> methods that ignore `this` behave like arrows.
+
+Next: generic design patterns, and when not to use generics.

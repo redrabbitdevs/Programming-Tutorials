@@ -1,0 +1,295 @@
+---
+language: typescript
+level: intermediate
+module: Generics
+order: 6
+title: Generic design patterns
+description: Spot generics that add noise or false safety, and use them well in a builder and a typed event emitter.
+minVersion: "5.0"
+objectives:
+  - Recognise a type parameter that only pretends to check something
+  - Chain a builder whose type grows with each call
+  - Type an event emitter so each event has its own payload
+estimatedMinutes: 35
+fundamentals: []
+---
+
+Generics can make an interface precise, or merely make it look clever. This lesson shows one trap and two patterns that earn their keep. It uses [generic classes](../generic-types-and-classes/) and [constraints](../generic-constraints/).
+
+## A return-only parameter is a promise nobody checks
+
+```ts title="gp_lie.ts"
+function parse<T>(json: string): T {
+  return JSON.parse(json);
+}
+
+const user = parse<{ name: string }>('{"nome":"Ada"}');
+try {
+  console.log(user.name.toUpperCase());
+} catch (error) {
+  console.log(String(error));
+}
+```
+
+This type-checks. `JSON.parse` returns `any`, which fits any `T`, and no code looks at the data. At run time `name` is missing:
+
+```bash frame="terminal"
+node gp_lie.ts
+```
+
+```text
+TypeError: Cannot read properties of undefined (reading 'toUpperCase')
+```
+
+`parse<User>(text)` is a type assertion written as a generic call. Return `unknown` and make the caller check:
+
+```ts title="gp_honest.ts"
+function parse(json: string): unknown {
+  return JSON.parse(json);
+}
+
+const data = parse('{"nome":"Ada"}');
+if (typeof data === "object" && data !== null && "name" in data) {
+  console.log(data.name);
+} else {
+  console.log("no name field");
+}
+```
+
+Now the missing field is handled. [Type predicates](../type-predicates/), the next lesson, package this kind of check into a function.
+
+```bash frame="terminal"
+node gp_honest.ts
+```
+
+```text
+no name field
+```
+
+## A builder that remembers
+
+A **builder** collects values through chained calls. Each call can return a builder with a bigger type. `&` joins two object types, and `Record<K, V>` is an object with the key `K`.
+
+```ts title="gp_builder.ts"
+class Builder<T extends object> {
+  readonly data: T;
+
+  constructor(data: T) {
+    this.data = data;
+  }
+
+  set<K extends string, V>(key: K, value: V): Builder<T & Record<K, V>> {
+    const next = { ...this.data, [key]: value };
+    return new Builder(next as T & Record<K, V>);
+  }
+}
+```
+
+The `as` is needed because the compiler cannot follow a computed key. It is inside one method, and callers get exact types.
+
+```ts title="gp_builder.ts (continued)"
+const built = new Builder({})
+  .set("host", "localhost")
+  .set("port", 8080).data;
+
+console.log(built.host.toUpperCase(), built.port + 1);
+```
+
+`built.host` is a `string` and `built.port` a `number`. Reading `built.user` would be an error.
+
+```bash frame="terminal"
+node gp_builder.ts
+```
+
+```text
+LOCALHOST 8081
+```
+
+## A typed event emitter
+
+Describe the events once, as a map from event name to payload type.
+
+```ts title="gp_emitter.ts"
+type Events = {
+  save: { id: number };
+  error: string;
+};
+
+class Emitter<E> {
+  #listeners: { [K in keyof E]?: ((payload: E[K]) => void)[] } = {};
+
+  on<K extends keyof E>(name: K, listener: (payload: E[K]) => void): void {
+    (this.#listeners[name] ??= []).push(listener);
+  }
+
+  emit<K extends keyof E>(name: K, payload: E[K]): void {
+    this.#listeners[name]?.forEach((listener) => listener(payload));
+  }
+}
+```
+
+The type of `#listeners` reads "for each event name `K`, an optional array of listeners for that payload". It is a [mapped type](../mapped-types/), covered later. `K` links the name you pass to the payload you get.
+
+```ts title="gp_emitter.ts (continued)"
+const app = new Emitter<Events>();
+
+app.on("save", (payload) => console.log("saved", payload.id));
+app.on("error", (message) => console.log(message.toUpperCase()));
+
+app.emit("save", { id: 7 });
+app.emit("error", "disk full");
+```
+
+Neither callback is annotated. `payload` is `{ id: number }` and `message` is `string`.
+
+```bash frame="terminal"
+node gp_emitter.ts
+```
+
+```text
+saved 7
+DISK FULL
+```
+
+A wrong payload is caught at the `emit` call:
+
+```ts title="gp_emitter_bad.ts"
+function emit<E, K extends keyof E>(name: K, payload: E[K]): void {
+  console.log(name, payload);
+}
+
+type Events = { save: { id: number }; error: string };
+
+emit<Events, "save">("save", "disk full");
+```
+
+This smaller function shows the same rule.
+
+```bash frame="terminal"
+npx tsc --noEmit --ignoreConfig --pretty false gp_emitter_bad.ts
+```
+
+```text
+gp_emitter_bad.ts(7,30): error TS2345: Argument of type 'string' is not assignable to parameter of type '{ id: number; }'.
+```
+
+## Signs of too much
+
+Drop a type parameter when it appears once, when it only appears in the return type, or when every caller passes the same argument. A union or a plain interface is easier to read and gives better error messages.
+
+## Common pitfalls
+
+- **Trusting `get<User>(url)`.** Nothing verified the response.
+- **Explicit arguments that could be inferred.** You must give all of them or none (defaults aside), which is why the bad example above names `"save"` too.
+- **Hiding `any` behind a generic.** The parameter looks checked while the body does anything at all.
+
+<Exercise title="Remove the listener">
+
+Make `on` return a function that removes that listener. For a `ping: number` event, subscribe, emit `1`, unsubscribe and emit `2`. Expected output: `got 1` only.
+
+<Solution>
+
+```ts title="ex_off.ts"
+class Channel<T> {
+  #listeners = new Set<(value: T) => void>();
+
+  on(listener: (value: T) => void): () => void {
+    this.#listeners.add(listener);
+    return () => this.#listeners.delete(listener);
+  }
+
+  emit(value: T): void {
+    this.#listeners.forEach((listener) => listener(value));
+  }
+}
+
+const ping = new Channel<number>();
+const off = ping.on((n) => console.log("got", n));
+ping.emit(1);
+off();
+ping.emit(2);
+```
+
+```text
+got 1
+```
+
+One channel per event needs only one type parameter, which is often the simpler design.
+
+</Solution>
+
+</Exercise>
+
+<Exercise title="Delete the needless generic">
+
+`function greet<T extends string>(name: T): void` prints `hi` and the name. Rewrite it without a type parameter and call it with `"Ada"`. Expected output: `hi Ada`.
+
+<Solution>
+
+```ts title="ex_greet.ts"
+function greet(name: string): void {
+  console.log("hi", name);
+}
+
+greet("Ada");
+```
+
+```text
+hi Ada
+```
+
+`T` appeared once, so it related nothing.
+
+</Solution>
+
+</Exercise>
+
+<Exercise title="A memo that computes once">
+
+Write `Memo<V>` with `get(key, make)`, which calls `make` only the first time for each key. Request `"a"` twice with a `make` that logs `computing` and returns `1`. Expected output: `computing`, `1`, `1`.
+
+<Solution>
+
+```ts title="ex_memo.ts"
+class Memo<V> {
+  #values = new Map<string, V>();
+
+  get(key: string, make: () => V): V {
+    let value = this.#values.get(key);
+    if (value === undefined) {
+      value = make();
+      this.#values.set(key, value);
+    }
+    return value;
+  }
+}
+
+const memo = new Memo<number>();
+const make = () => {
+  console.log("computing");
+  return 1;
+};
+const one = memo.get("a", make);
+console.log(one);
+console.log(memo.get("a", make));
+```
+
+```text
+computing
+1
+1
+```
+
+`V` relates what `make` produces to what `get` returns.
+
+</Solution>
+
+</Exercise>
+
+## Recap
+
+- A parameter used only in the return type checks nothing. Prefer `unknown`.
+- Builders can grow their type with each call.
+- An event map plus `K extends keyof E` ties every event name to its payload.
+
+Next: type predicates, your own narrowing functions.

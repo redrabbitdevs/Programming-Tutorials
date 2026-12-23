@@ -1,0 +1,258 @@
+---
+language: typescript
+level: intermediate
+module: Type operators
+order: 12
+title: Mapped types
+description: Build a new object type by transforming every property of another, including its modifiers and names.
+minVersion: "5.0"
+objectives:
+  - "Write `{ [K in keyof T]: ... }`"
+  - Add and remove `readonly` and `?`
+  - Rename or drop keys with `as`
+estimatedMinutes: 35
+fundamentals: []
+---
+
+You have a `User` type and need the same fields as error messages, or all optional, or all read-only. A **mapped type** loops over property names and builds a new object type. It uses [keyof](../keyof-typeof/) and [indexed access](../indexed-access-types/).
+
+## The loop
+
+`[K in keyof T]` declares a property for each name in `T`. `T[K]` is that property's original type.
+
+```ts title="mt_basic.ts"
+type User = { name: string; age: number };
+
+type Errors<T> = { [K in keyof T]: string[] };
+
+const errors: Errors<User> = {
+  name: [],
+  age: ["must be positive"],
+};
+
+console.log(errors.age.join(", "));
+```
+
+`Errors<User>` has exactly the keys of `User`. Forget one and the compiler says so.
+
+```bash frame="terminal"
+node mt_basic.ts
+```
+
+```text
+must be positive
+```
+
+## Modifiers
+
+Write `readonly` or `?` to add them to every property. Put a `-` in front to remove them.
+
+```ts title="mt_modifiers.ts"
+type Frozen<T> = { readonly [K in keyof T]: T[K] };
+type Draft<T> = { -readonly [K in keyof T]?: T[K] };
+
+const point: Frozen<{ x: number; y: number }> = { x: 1, y: 2 };
+const draft: Draft<typeof point> = {};
+draft.x = point.x + 1;
+
+console.log(point, draft);
+```
+
+`Draft` removes `readonly` and makes each property optional. `-?` removes optionality, which is how the built-in `Required<T>` works.
+
+```bash frame="terminal"
+node mt_modifiers.ts
+```
+
+```text
+{ x: 1, y: 2 } { x: 2 }
+```
+
+A frozen property cannot be assigned:
+
+```ts title="mt_frozen.ts"
+type Frozen<T> = { readonly [K in keyof T]: T[K] };
+
+const point: Frozen<{ x: number }> = { x: 1 };
+point.x = 2;
+```
+
+The error is the same as for a hand-written `readonly`.
+
+```bash frame="terminal"
+npx tsc --noEmit --ignoreConfig --pretty false mt_frozen.ts
+```
+
+```text
+mt_frozen.ts(4,7): error TS2540: Cannot assign to 'x' because it is a read-only property.
+```
+
+## Renaming keys with as
+
+An `as` clause after `keyof T` computes a new name. Here each property becomes a getter. `Capitalize` is a built-in string type, and `string & K` keeps only string keys, because a key may also be a symbol.
+
+```ts title="mt_getters.ts"
+type Getters<T> = {
+  [K in keyof T as `get${Capitalize<string & K>}`]: () => T[K];
+};
+
+const user: Getters<{ name: string; age: number }> = {
+  getName: () => "Ada",
+  getAge: () => 36,
+};
+
+console.log(user.getName(), user.getAge());
+```
+
+The backtick type is a [template literal type](../template-literal-types/), the next lesson.
+
+```bash frame="terminal"
+node mt_getters.ts
+```
+
+```text
+Ada 36
+```
+
+## Dropping keys
+
+If the `as` clause produces `never`, the property is left out. A conditional type decides which.
+
+```ts title="mt_drop.ts"
+type StringsOnly<T> = {
+  [K in keyof T as T[K] extends string ? K : never]: T[K];
+};
+
+type User = { name: string; email: string; age: number };
+
+const contact: StringsOnly<User> = { name: "Ada", email: "a@x.org" };
+
+console.log(Object.keys(contact));
+```
+
+Only `name` and `email` remain. Adding `age` to `contact` would be an excess-property error.
+
+```bash frame="terminal"
+node mt_drop.ts
+```
+
+```text
+[ 'name', 'email' ]
+```
+
+## Mapping a union of names
+
+The loop can run over any union of keys, not only `keyof T`.
+
+```ts title="mt_flags.ts"
+type Flags<Name extends string> = { [K in Name]: boolean };
+
+const flags: Flags<"dark" | "beta"> = { dark: true, beta: false };
+
+console.log(flags);
+```
+
+This is what `Record<Name, boolean>` does.
+
+```bash frame="terminal"
+node mt_flags.ts
+```
+
+```text
+{ dark: true, beta: false }
+```
+
+## Common pitfalls
+
+- **Expecting run-time changes.** A `Frozen<T>` object is still mutable JavaScript, and no getter is generated for you.
+- **Assuming the mapping is deep.** Only one level changes. Nested objects keep their modifiers.
+- **Rewriting built-ins.** `Partial`, `Required`, `Readonly`, `Pick` and `Record` are mapped types already.
+
+<Exercise title="Nullable fields">
+
+Write `Nullable<T>` where every property may also be `null`. Make a `Nullable<{ id: number; name: string }>` with a `null` name and print it. Expected output: `{ id: 1, name: null }`.
+
+<Solution>
+
+```ts title="ex_nullable.ts"
+type Nullable<T> = { [K in keyof T]: T[K] | null };
+
+const row: Nullable<{ id: number; name: string }> = { id: 1, name: null };
+console.log(row);
+```
+
+```text
+{ id: 1, name: null }
+```
+
+The value type on the right can be any expression using `T[K]`.
+
+</Solution>
+
+</Exercise>
+
+<Exercise title="Change handlers">
+
+Write `Handlers<T>` that turns `{ name: string }` into `{ onName: (value: string) => void }`. Implement it for `name` and `count`, and call both with `"Ada"` and `2`. Expected output: `Ada`, then `2`.
+
+<Solution>
+
+```ts title="ex_handlers.ts"
+type Handlers<T> = {
+  [K in keyof T as `on${Capitalize<string & K>}`]: (value: T[K]) => void;
+};
+
+const handlers: Handlers<{ name: string; count: number }> = {
+  onName: (value) => console.log(value),
+  onCount: (value) => console.log(value),
+};
+
+handlers.onName("Ada");
+handlers.onCount(2);
+```
+
+```text
+Ada
+2
+```
+
+Each callback gets the type of its own property.
+
+</Solution>
+
+</Exercise>
+
+<Exercise title="Remove one key">
+
+Write `Without<T, Name>` that drops the key `Name`. Apply it to `{ id: number; password: string }` to remove `password`, create a value and print it. Expected output: `{ id: 7 }`.
+
+<Solution>
+
+```ts title="ex_without.ts"
+type Without<T, Name> = {
+  [K in keyof T as K extends Name ? never : K]: T[K];
+};
+
+type Account = { id: number; password: string };
+
+const safe: Without<Account, "password"> = { id: 7 };
+console.log(safe);
+```
+
+```text
+{ id: 7 }
+```
+
+This is the idea behind the built-in `Omit`.
+
+</Solution>
+
+</Exercise>
+
+## Recap
+
+- `[K in keyof T]` builds one property per key.
+- `readonly` and `?` can be added, or removed with `-`.
+- `as` renames keys, and `never` drops them.
+
+Next: template literal types.

@@ -1,0 +1,248 @@
+---
+language: typescript
+level: intermediate
+module: Generics
+order: 4
+title: const type parameters
+description: Make a generic function infer exact literal types, so callers do not have to write as const.
+minVersion: "5.0"
+objectives:
+  - Predict when inference widens a literal to `string` or `number`
+  - Use a `const` type parameter to keep literal, readonly types
+  - Recognise when `const` has no effect
+estimatedMinutes: 25
+fundamentals: []
+---
+
+When you pass `["a", "b"]` to a generic function, the compiler usually infers `string[]`. That is often right, but not when the exact strings matter, as with route paths or event names. A **`const` type parameter**, added in [TypeScript 5.0](https://www.typescriptlang.org/docs/handbook/release-notes/typescript-5-0.html), asks for the exact type. It assumes you know [literal types and as const](../../beginner/literal-types/).
+
+## Widening
+
+Here the result can only be some `string`, so it is not accepted where one of two exact paths is required.
+
+```ts title="cp_widen.ts"
+function routes<T extends string>(paths: T[]): T[] {
+  return paths;
+}
+
+function list<T>(items: T): T {
+  return items;
+}
+
+const a = routes(["/home", "/about"]);
+const b: ("/home" | "/about")[] = list(["/home", "/about"]);
+const c = list(["/home", "/about"]);
+const d: "/home" = c[0];
+
+console.log(a, b, d);
+```
+
+`a` keeps the literals, because the constraint `extends string` tells inference that literal types are wanted. `b` works because its annotation supplies them. `c` has no hint, so it is `string[]`.
+
+```bash frame="terminal"
+npx tsc --noEmit --ignoreConfig --pretty false cp_widen.ts
+```
+
+```text
+cp_widen.ts(12,7): error TS2322: Type 'string' is not assignable to type '"/home"'.
+```
+
+## Asking for const
+
+Put `const` before the parameter. The argument is then inferred much as if the caller had written `as const`.
+
+```ts title="cp_const.ts"
+function routes<const T extends readonly string[]>(paths: T): T {
+  return paths;
+}
+
+const paths = routes(["/home", "/about"]);
+const home: "/home" = paths[0];
+
+console.log(home);
+console.log(paths.length);
+```
+
+`paths` is `readonly ["/home", "/about"]`: a readonly tuple with both literals, in order.
+
+```bash frame="terminal"
+node cp_const.ts
+```
+
+```text
+/home
+2
+```
+
+Readonly means what it says:
+
+```ts title="cp_readonly.ts"
+function routes<const T extends readonly string[]>(paths: T): T {
+  return paths;
+}
+
+const paths = routes(["/home", "/about"]);
+paths.push("/admin");
+```
+
+A readonly tuple has no `push`.
+
+```bash frame="terminal"
+npx tsc --noEmit --ignoreConfig --pretty false cp_readonly.ts
+```
+
+```text
+cp_readonly.ts(6,7): error TS2339: Property 'push' does not exist on type 'readonly ["/home", "/about"]'.
+```
+
+## The constraint must allow readonly
+
+`const T extends string[]` looks reasonable, but a mutable array type cannot hold the readonly tuple. The compiler then infers a mutable tuple, so you keep the literals but lose `readonly` (TypeScript 5.0 inferred plain `string[]` here). Write `readonly string[]` in the constraint to get both.
+
+## Objects work too
+
+`const` applies to the whole argument, including nested objects.
+
+```ts title="cp_object.ts"
+function defineConfig<const T>(config: T): T {
+  return config;
+}
+
+const config = defineConfig({ env: "dev", ports: [80, 443] });
+const env: "dev" = config.env;
+const firstPort: 80 = config.ports[0];
+
+console.log(env, firstPort);
+```
+
+Without `const`, `env` would be `string` and `ports` would be `number[]`.
+
+```bash frame="terminal"
+node cp_object.ts
+```
+
+```text
+dev 80
+```
+
+## Only the call site counts
+
+`const` affects expressions written **in the call**. A variable already has a type, and passing it cannot narrow that type afterwards.
+
+```ts title="cp_variable.ts"
+function list<const T>(items: T): T {
+  return items;
+}
+
+const names = ["ada", "alan"];
+const result = list(names);
+const first: "ada" = result[0];
+
+console.log(first);
+```
+
+`names` was widened to `string[]` when it was declared.
+
+```bash frame="terminal"
+npx tsc --noEmit --ignoreConfig --pretty false cp_variable.ts
+```
+
+```text
+cp_variable.ts(7,7): error TS2322: Type 'string' is not assignable to type '"ada"'.
+```
+
+## When to use it
+
+Use a `const` type parameter in helpers whose whole point is to remember exact values: route lists, configuration definitions, state names. Leave it off in general utilities. A `first` function whose result is `"Ada"` instead of `string` can make later assignments awkward.
+
+## Common pitfalls
+
+- **Expecting `const` to freeze anything.** It changes types only. JavaScript can still change the array.
+- **A mutable array constraint.** Use `readonly T[]` or `readonly unknown[]`.
+- **Passing a variable.** Add `as const` where the variable is declared instead.
+
+<Exercise title="State names">
+
+Write `states<const T extends readonly string[]>(names: T): T`. Call it with `"idle"` and `"busy"`, assign the second element to a variable of type `"busy"`, and print it. Expected output: `busy`.
+
+<Solution>
+
+```ts title="ex_states.ts"
+function states<const T extends readonly string[]>(names: T): T {
+  return names;
+}
+
+const all = states(["idle", "busy"]);
+const second: "busy" = all[1];
+console.log(second);
+```
+
+```text
+busy
+```
+
+The tuple remembers which literal is at each position.
+
+</Solution>
+
+</Exercise>
+
+<Exercise title="A tuple without as const">
+
+Write `tuple<const T extends readonly unknown[]>(...values: T): T`. Call `tuple("x", 10, true)` and print the result and its `length`. Expected output: `[ 'x', 10, true ] 3`.
+
+<Solution>
+
+```ts title="ex_tuple.ts"
+function tuple<const T extends readonly unknown[]>(...values: T): T {
+  return values;
+}
+
+const mixed = tuple("x", 10, true);
+const three: 3 = mixed.length;
+console.log(mixed, three);
+```
+
+```text
+[ 'x', 10, true ] 3
+```
+
+Rest parameters collect into a tuple, so even the length is a literal type.
+
+</Solution>
+
+</Exercise>
+
+<Exercise title="Keys that must exist">
+
+Write `menu<const T extends readonly { id: string }[]>(items: T): T`. Define items with ids `open` and `quit`, then declare a variable of type `(typeof items)[number]["id"]`, meaning "any id in the list", set it to `"quit"` and print it. Expected output: `quit`.
+
+<Solution>
+
+```ts title="ex_menu.ts"
+function menu<const T extends readonly { id: string }[]>(items: T): T {
+  return items;
+}
+
+const items = menu([{ id: "open" }, { id: "quit" }]);
+const choice: (typeof items)[number]["id"] = "quit";
+console.log(choice);
+```
+
+```text
+quit
+```
+
+`"save"` would be rejected. The [indexed access lesson](../indexed-access-types/) explains the type expression.
+
+</Solution>
+
+</Exercise>
+
+## Recap
+
+- Inference widens literals unless something asks for them.
+- `<const T>` infers literal, readonly types from expressions written in the call.
+- Give array constraints as `readonly`.
+
+Next: `NoInfer`, which controls where a type argument comes from.

@@ -1,0 +1,261 @@
+---
+language: typescript
+level: intermediate
+module: Generics
+order: 1
+title: Generic functions
+description: Write functions that accept many types and still remember which one they were given, using type parameters.
+minVersion: "5.0"
+objectives:
+  - Declare a type parameter on a function
+  - Read how the compiler infers type arguments, and pass them explicitly when it cannot
+  - Decide when a generic is worth having
+estimatedMinutes: 30
+fundamentals: []
+---
+
+A function that returns the first item of a list works for any list. Typing it is the hard part: `string[]` is too narrow, and `unknown[]` throws away what you knew. A **generic function** keeps that knowledge. It builds on [typing functions](../../beginner/function-types/) and [arrays and tuples](../../beginner/arrays-and-tuples/).
+
+## The problem with unknown
+
+This version accepts any array, but the caller gets back `unknown` and cannot use it.
+
+```ts title="gen_unknown.ts"
+function first(items: unknown[]): unknown {
+  return items[0];
+}
+
+const leader = first(["Ada", "Linus"]);
+console.log(leader.toUpperCase());
+```
+
+The program would run, yet the compiler rejects it.
+
+```bash frame="terminal"
+npx tsc --noEmit --ignoreConfig --pretty false gen_unknown.ts
+```
+
+```text
+gen_unknown.ts(6,13): error TS18046: 'leader' is of type 'unknown'.
+```
+
+## A type parameter
+
+Write `<T>` after the function name. `T` is a **type parameter**, a placeholder that is filled in separately for each call. Here it links the input to the output: whatever the array holds, that is what comes back.
+
+```ts title="gen_first.ts"
+function first<T>(items: T[]): T | undefined {
+  return items[0];
+}
+
+const leader = first(["Ada", "Linus"]);
+const score = first([98, 71]);
+
+console.log(leader?.toUpperCase());
+console.log(score?.toFixed(1));
+```
+
+In the first call `T` is `string`, so `leader` is `string | undefined`. In the second it is `number`. You did not write either type: the compiler inferred the **type argument** from the value you passed. The `| undefined` is there because an empty array has no first item.
+
+```bash frame="terminal"
+node gen_first.ts
+```
+
+```text
+ADA
+98.0
+```
+
+Like every annotation, `<T>` is erased before the program runs. There is one function in the JavaScript, not one per type.
+
+## More than one parameter
+
+A function can declare several type parameters. Arrow functions use the same syntax, with `<...>` before the parentheses.
+
+```ts title="gen_pair.ts"
+const pair = <A, B>(left: A, right: B): [A, B] => [left, right];
+
+function mapAll<In, Out>(items: In[], change: (item: In) => Out): Out[] {
+  return items.map(change);
+}
+
+const entry = pair("age", 36);
+const lengths = mapAll(["a", "bcd"], (word) => word.length);
+
+console.log(entry);
+console.log(lengths);
+```
+
+`entry` is `[string, number]`. In `mapAll`, `In` comes from the array, which gives `word` its type, and `Out` comes from what the callback returns.
+
+```bash frame="terminal"
+node gen_pair.ts
+```
+
+```text
+[ 'age', 36 ]
+[ 1, 3 ]
+```
+
+## Passing type arguments yourself
+
+Sometimes there is nothing to infer from. An empty array literal says nothing about its items, so you name the type at the call site.
+
+```ts title="gen_explicit.ts"
+function emptyList<T>(): T[] {
+  return [];
+}
+
+const ids = emptyList<number>();
+ids.push(7);
+ids.push("eight");
+
+console.log(ids);
+```
+
+`<number>` fixes `T`, so the string is rejected.
+
+```bash frame="terminal"
+npx tsc --noEmit --ignoreConfig --pretty false gen_explicit.ts
+```
+
+```text
+gen_explicit.ts(7,10): error TS2345: Argument of type 'string' is not assignable to parameter of type 'number'.
+```
+
+Reach for explicit type arguments only when inference has nothing to work with or picks something too narrow. Otherwise let it work.
+
+## What you can do with a T
+
+Inside the function, `T` could be anything, so the compiler only allows what works for every type. You can store it, return it and put it in arrays. You cannot call `.length` or add to it. The [next lesson](../generic-constraints/) shows how to ask for more.
+
+## Is the generic needed?
+
+A type parameter should **relate** two things: two parameters, or a parameter and the return type. If `T` appears once, it adds nothing.
+
+```ts title="gen_needless.ts"
+function printAll<T>(items: T[]): void {
+  console.log(items.join(", "));
+}
+
+function printEach(items: unknown[]): void {
+  console.log(items.join(", "));
+}
+
+printAll([1, 2]);
+printEach([1, 2]);
+```
+
+Both accept the same calls. `printEach` says so more plainly.
+
+```bash frame="terminal"
+node gen_needless.ts
+```
+
+```text
+1, 2
+1, 2
+```
+
+## Common pitfalls
+
+- **Returning a specific type from a generic.** `return "none"` in a function that returns `T` is an error, because the caller chooses `T`, not you.
+- **Forgetting the empty case.** `items[0]` is typed as `T` even when the array is empty (without `noUncheckedIndexedAccess`), so write `T | undefined` yourself.
+- **Adding `<T>` out of habit.** If `T` is used once, delete it.
+
+<Exercise title="The last item">
+
+Write `last<T>(items: T[]): T | undefined`. Print `last([1, 2, 3])` and `last([])`. Expected output: `3`, then `undefined`.
+
+<Solution>
+
+```ts title="ex_last.ts"
+function last<T>(items: T[]): T | undefined {
+  return items.at(-1);
+}
+
+console.log(last([1, 2, 3]));
+console.log(last([]));
+```
+
+```text
+3
+undefined
+```
+
+`at(-1)` is already typed as `T | undefined`.
+
+</Solution>
+
+</Exercise>
+
+<Exercise title="Split a list in two">
+
+Write `partition<T>(items: T[], keep: (item: T) => boolean): [T[], T[]]`, returning the items that pass and the items that fail. Split `[5, 12, 8, 30]` at "greater than 10". Expected output: `[ 12, 30 ] [ 5, 8 ]`.
+
+<Solution>
+
+```ts title="ex_partition.ts"
+function partition<T>(items: T[], keep: (item: T) => boolean): [T[], T[]] {
+  const yes: T[] = [];
+  const no: T[] = [];
+  for (const item of items) {
+    (keep(item) ? yes : no).push(item);
+  }
+  return [yes, no];
+}
+
+const [big, small] = partition([5, 12, 8, 30], (n) => n > 10);
+console.log(big, small);
+```
+
+```text
+[ 12, 30 ] [ 5, 8 ]
+```
+
+One `T` ties the items, the callback and both results together.
+
+</Solution>
+
+</Exercise>
+
+<Exercise title="Group by a key">
+
+Write `groupBy<T>(items: T[], keyOf: (item: T) => string): Record<string, T[]>`. Group `["apple", "avocado", "banana"]` by first letter. Expected output: `{ a: [ 'apple', 'avocado' ], b: [ 'banana' ] }`.
+
+<Solution>
+
+```ts title="ex_group_by.ts"
+function groupBy<T>(
+  items: T[],
+  keyOf: (item: T) => string,
+): Record<string, T[]> {
+  const groups: Record<string, T[]> = {};
+  for (const item of items) {
+    (groups[keyOf(item)] ??= []).push(item);
+  }
+  return groups;
+}
+
+const fruit = ["apple", "avocado", "banana"];
+console.log(groupBy(fruit, (word) => word[0]));
+```
+
+```text
+{ a: [ 'apple', 'avocado' ], b: [ 'banana' ] }
+```
+
+`??=` creates the array the first time a key appears.
+
+</Solution>
+
+</Exercise>
+
+## Recap
+
+- `<T>` declares a type parameter. Each call fills it in.
+- The compiler infers type arguments from the values. Write `fn<Type>()` when it has nothing to go on.
+- Inside the function you can do only what is safe for every `T`.
+- Use a generic to relate two types, not to decorate one.
+
+Next: constraints, which let a type parameter demand certain properties.

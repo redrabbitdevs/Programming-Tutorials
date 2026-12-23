@@ -1,0 +1,244 @@
+---
+language: typescript
+level: intermediate
+module: Type operators
+order: 10
+title: Conditional types
+description: Choose one type or another depending on a test, and understand how the choice spreads over unions.
+minVersion: "5.0"
+objectives:
+  - "Write `T extends U ? X : Y`"
+  - Predict how a conditional type distributes over a union
+  - Stop distribution with square brackets
+estimatedMinutes: 35
+fundamentals: []
+---
+
+A **conditional type** is an `if` for types: `T extends U ? X : Y` is `X` when `T` is assignable to `U`, and `Y` otherwise. The standard library uses it for helpers such as `NonNullable`. It builds on [unions](../../beginner/union-types/) and [constraints](../generic-constraints/).
+
+## The basic form
+
+```ts title="ct_basic.ts"
+type Kind<T> = T extends string ? "text" : "other";
+
+const a: Kind<"hi"> = "text";
+const b: Kind<42> = "other";
+
+function kindOf<T>(value: T): Kind<T> {
+  return (typeof value === "string" ? "text" : "other") as Kind<T>;
+}
+
+const c = kindOf("word");
+console.log(a, b, c);
+```
+
+The result of `kindOf("word")` is typed as `"text"`. The `as` is needed because the compiler cannot evaluate a condition on a `T` it does not yet know.
+
+```bash frame="terminal"
+node ct_basic.ts
+```
+
+```text
+text other text
+```
+
+## never removes things
+
+`never` is the empty union. Returning it from one branch filters members out. Here is your own `NonNullable`, under another name:
+
+```ts title="ct_present.ts"
+type Present<T> = T extends null | undefined ? never : T;
+
+const user: Present<string | null | undefined> = null;
+console.log(user);
+```
+
+The error shows that only `string` survived.
+
+```bash frame="terminal"
+npx tsc --noEmit --ignoreConfig --pretty false ct_present.ts
+```
+
+```text
+ct_present.ts(3,7): error TS2322: Type 'null' is not assignable to type 'string'.
+```
+
+## Distribution over unions
+
+How did that work? `string | null` as a whole does not extend `null | undefined`. When the checked type is a **bare type parameter** and you pass a union, the condition is applied to each member separately and the results are joined. This is **distribution**.
+
+```ts title="ct_distribute.ts"
+type ToArray<T> = T extends unknown ? T[] : never;
+
+const mixed: ToArray<string | number> = ["a", 1];
+console.log(mixed);
+```
+
+`ToArray<string | number>` is `string[] | number[]`, so an array holding both is rejected.
+
+```bash frame="terminal"
+npx tsc --noEmit --ignoreConfig --pretty false ct_distribute.ts
+```
+
+```text
+ct_distribute.ts(3,7): error TS2322: Type '(string | number)[]' is not assignable to type 'string[] | number[]'.
+  Type '(string | number)[]' is not assignable to type 'string[]'.
+    Type 'string | number' is not assignable to type 'string'.
+      Type 'number' is not assignable to type 'string'.
+```
+
+## Turning distribution off
+
+Wrap both sides in square brackets. `[T]` is no longer a bare parameter, so the union is tested as one thing.
+
+```ts title="ct_whole.ts"
+type ToArrayWhole<T> = [T] extends [unknown] ? T[] : never;
+
+const mixed: ToArrayWhole<string | number> = ["a", 1];
+console.log(mixed);
+```
+
+Now the result is `(string | number)[]`.
+
+```bash frame="terminal"
+node ct_whole.ts
+```
+
+```text
+[ 'a', 1 ]
+```
+
+The same trick is how you test for `never`. Distributing over an empty union produces `never` without ever looking at your condition:
+
+```ts title="ct_never.ts"
+type Loose<T> = T extends never ? "empty" : "not empty";
+type Strict<T> = [T] extends [never] ? "empty" : "not empty";
+
+const strict: Strict<never> = "empty";
+const loose: Loose<never> = "empty";
+
+console.log(strict, loose);
+```
+
+Only the second declaration fails, because `Loose<never>` is `never`.
+
+```bash frame="terminal"
+npx tsc --noEmit --ignoreConfig --pretty false ct_never.ts
+```
+
+```text
+ct_never.ts(5,7): error TS2322: Type '"empty"' is not assignable to type 'never'.
+```
+
+## Choosing by input
+
+Conditions can be chained like `else if`, and a mapping from an input type to an output type reads well this way.
+
+```ts title="ct_chain.ts"
+type Zero<T> = T extends string ? "" : T extends number ? 0 : false;
+
+function zero<T extends string | number | boolean>(sample: T): Zero<T> {
+  const result =
+    typeof sample === "string" ? "" : typeof sample === "number" ? 0 : false;
+  return result as Zero<T>;
+}
+
+console.log(JSON.stringify([zero("x"), zero(5), zero(true)]));
+```
+
+`zero("x")` is typed `""` and `zero(5)` is typed `0`.
+
+```bash frame="terminal"
+node ct_chain.ts
+```
+
+```text
+["",0,false]
+```
+
+When there are only two or three fixed cases, [overloads](../../beginner/overloads/) are often easier to read and need no `as`.
+
+## Common pitfalls
+
+- **Surprising distribution.** If a union comes out split apart, you wanted `[T] extends [U]`.
+- **Reading `extends` as inheritance.** It means "is assignable to". `"a" extends string` is true.
+- **Trusting the `as`.** The implementation is not checked against the conditional type, so test each branch.
+
+<Exercise title="Flatten one level">
+
+Write `Flatten<T>`: if `T` is an array give its element type, using indexed access, otherwise `T`. Assign a `number` to `Flatten<number[]>` and a `string` to `Flatten<string>` and print both. Expected output: `1 a`.
+
+<Solution>
+
+```ts title="ex_flatten.ts"
+type Flatten<T> = T extends unknown[] ? T[number] : T;
+
+const a: Flatten<number[]> = 1;
+const b: Flatten<string> = "a";
+console.log(a, b);
+```
+
+```text
+1 a
+```
+
+In the true branch the compiler knows `T` is an array, so `T[number]` is allowed.
+
+</Solution>
+
+</Exercise>
+
+<Exercise title="Keep only strings">
+
+Write `type OnlyStrings<T>` that keeps the string members of a union. Apply it to `"a" | 1 | "b" | true`, declare an array of that type holding every allowed value, and print it. Expected output: `[ 'a', 'b' ]`.
+
+<Solution>
+
+```ts title="ex_only_strings.ts"
+type OnlyStrings<T> = T extends string ? T : never;
+
+const kept: OnlyStrings<"a" | 1 | "b" | true>[] = ["a", "b"];
+console.log(kept);
+```
+
+```text
+[ 'a', 'b' ]
+```
+
+Distribution tests each member, and `never` drops the rest.
+
+</Solution>
+
+</Exercise>
+
+<Exercise title="Is it a union member or the whole?">
+
+Write `type IsString<T>` that answers `"yes"` only when the **whole** of `T` is a string type. Show it for `"a" | "b"` and for `"a" | 1`, assigning the right literal to each and printing both. Expected output: `yes no`.
+
+<Solution>
+
+```ts title="ex_is_string.ts"
+type IsString<T> = [T] extends [string] ? "yes" : "no";
+
+const a: IsString<"a" | "b"> = "yes";
+const b: IsString<"a" | 1> = "no";
+console.log(a, b);
+```
+
+```text
+yes no
+```
+
+Without the brackets, `IsString<"a" | 1>` would be `"yes" | "no"`.
+
+</Solution>
+
+</Exercise>
+
+## Recap
+
+- `T extends U ? X : Y` chooses a type by assignability.
+- A bare parameter distributes over unions, and `never` filters members out.
+- `[T] extends [U]` tests the union as a whole.
+
+Next: `infer`, which captures a piece of the type being tested.

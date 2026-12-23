@@ -1,0 +1,273 @@
+---
+language: typescript
+level: intermediate
+module: Generics
+order: 2
+title: Constraints and keyof
+description: Limit what a type parameter accepts with extends, and use keyof to accept only real property names.
+minVersion: "5.0"
+objectives:
+  - Constrain a type parameter with `extends`
+  - Get the property names of a type with `keyof`
+  - Write functions such as `pluck` that reject misspelled keys
+estimatedMinutes: 30
+fundamentals: []
+---
+
+A bare `T` can be anything, so you can do almost nothing with it. A **constraint** says what `T` must at least be. You keep the exact type the caller passed, and you may use what the constraint promises. This follows on from [generic functions](../generic-functions/).
+
+## extends
+
+`<T extends { length: number }>` accepts any type that has a numeric `length`: strings, arrays and your own objects.
+
+```ts title="con_longest.ts"
+function longest<T extends { length: number }>(a: T, b: T): T {
+  return b.length > a.length ? b : a;
+}
+
+const word = longest("pear", "banana");
+const list = longest([1, 2, 3], [4]);
+
+console.log(word.toUpperCase());
+console.log(list.join("+"));
+```
+
+`word` is still a `string` and `list` still a `number[]`. A plain parameter of type `{ length: number }` would have returned only that shape, and `toUpperCase` would be gone.
+
+```bash frame="terminal"
+node con_longest.ts
+```
+
+```text
+BANANA
+1+2+3
+```
+
+A value that lacks the property is rejected at the call:
+
+```ts title="con_longest_bad.ts"
+function size<T extends { length: number }>(value: T): number {
+  return value.length;
+}
+
+console.log(size(42));
+```
+
+A number has no `length`.
+
+```bash frame="terminal"
+npx tsc --noEmit --ignoreConfig --pretty false con_longest_bad.ts
+```
+
+```text
+con_longest_bad.ts(5,18): error TS2345: Argument of type 'number' is not assignable to parameter of type '{ length: number; }'.
+```
+
+## keyof
+
+`keyof T` is the union of the property names of `T`. For `{ id: number; title: string }` it is `"id" | "title"`, a [union of literal types](../../beginner/literal-types/).
+
+```ts title="con_keyof.ts"
+type Book = { id: number; title: string };
+
+function describe(key: keyof Book): string {
+  return `column: ${key}`;
+}
+
+console.log(describe("title"));
+console.log(describe("author"));
+```
+
+`author` is not a property of `Book`.
+
+```bash frame="terminal"
+npx tsc --noEmit --ignoreConfig --pretty false con_keyof.ts
+```
+
+```text
+con_keyof.ts(8,22): error TS2345: Argument of type '"author"' is not assignable to parameter of type 'keyof Book'.
+```
+
+## One parameter constrained by another
+
+The useful pattern combines the two. `K extends keyof T` means "K is one of the property names of this particular T". The return type `T[K]` means "the type of that property"; [indexed access types](../indexed-access-types/) cover the notation in full.
+
+```ts title="con_get.ts"
+function get<T, K extends keyof T>(object: T, key: K): T[K] {
+  return object[key];
+}
+
+const book = { id: 1, title: "Emma" };
+const title = get(book, "title");
+const id = get(book, "id");
+
+console.log(title.toUpperCase());
+console.log(id + 1);
+```
+
+The compiler knows `title` is a `string` and `id` is a `number`, because each call picks a different `K`.
+
+```bash frame="terminal"
+node con_get.ts
+```
+
+```text
+EMMA
+2
+```
+
+A misspelled key stops the build instead of producing `undefined` later.
+
+```ts title="con_get_bad.ts"
+function get<T, K extends keyof T>(object: T, key: K): T[K] {
+  return object[key];
+}
+
+console.log(get({ id: 1, title: "Emma" }, "titel"));
+```
+
+The error lists what was allowed.
+
+```bash frame="terminal"
+npx tsc --noEmit --ignoreConfig --pretty false con_get_bad.ts
+```
+
+```text
+con_get_bad.ts(5,43): error TS2345: Argument of type '"titel"' is not assignable to parameter of type '"id" | "title"'.
+```
+
+## pluck
+
+The same idea works across an array: take one property from every item.
+
+```ts title="con_pluck.ts"
+function pluck<T, K extends keyof T>(items: T[], key: K): T[K][] {
+  return items.map((item) => item[key]);
+}
+
+const users = [
+  { name: "Ada", age: 36 },
+  { name: "Alan", age: 41 },
+];
+
+const ages = pluck(users, "age");
+console.log(pluck(users, "name"));
+console.log(Math.max(...ages));
+```
+
+`ages` is `number[]`, so `Math.max` accepts it.
+
+```bash frame="terminal"
+node con_pluck.ts
+```
+
+```text
+[ 'Ada', 'Alan' ]
+41
+```
+
+## Common pitfalls
+
+- **Returning the constraint instead of `T`.** `T extends Named` means "at least `Named`". Returning a fresh `{ name: "x" }` as `T` is an error, because the caller's `T` may have more properties.
+- **Constraining when a plain type would do.** `function f(x: Named): void` is simpler than `<T extends Named>(x: T): void` if nothing else mentions `T`.
+- **Typing the key as `string`.** It accepts typos, and `object[key]` no longer type-checks.
+
+<Exercise title="The item with the highest score">
+
+Write `best<T extends { score: number }>(items: T[]): T | undefined`. Call it with players `Kim` (7) and `Ash` (9) and print the winner's `name`. Expected output: `Ash`.
+
+<Solution>
+
+```ts title="ex_best.ts"
+function best<T extends { score: number }>(items: T[]): T | undefined {
+  let winner: T | undefined;
+  for (const item of items) {
+    if (!winner || item.score > winner.score) {
+      winner = item;
+    }
+  }
+  return winner;
+}
+
+const players = [
+  { name: "Kim", score: 7 },
+  { name: "Ash", score: 9 },
+];
+console.log(best(players)?.name);
+```
+
+```text
+Ash
+```
+
+Returning `T` keeps `name` available, although the function never mentions it.
+
+</Solution>
+
+</Exercise>
+
+<Exercise title="Set a property">
+
+Write `withValue<T, K extends keyof T>(object: T, key: K, value: T[K]): T` that returns a changed copy. Change `port` in `{ host: "localhost", port: 80 }` to `8080`. Expected output: `{ host: 'localhost', port: 8080 }`.
+
+<Solution>
+
+```ts title="ex_with_value.ts"
+function withValue<T, K extends keyof T>(
+  object: T,
+  key: K,
+  value: T[K],
+): T {
+  return { ...object, [key]: value };
+}
+
+const config = { host: "localhost", port: 80 };
+console.log(withValue(config, "port", 8080));
+```
+
+```text
+{ host: 'localhost', port: 8080 }
+```
+
+Passing `"8080"` would be an error, because `T[K]` is `number` here.
+
+</Solution>
+
+</Exercise>
+
+<Exercise title="Pick several properties">
+
+Write `pick<T, K extends keyof T>(object: T, keys: K[]): Pick<T, K>`. `Pick<T, K>` is a built-in type: `T` cut down to the properties in `K`. Start from an empty object with `{} as Pick<T, K>`, where `as` tells the compiler which type to assume. Pick `id` and `name` from `{ id: 1, name: "Ada", password: "x" }`. Expected output: `{ id: 1, name: 'Ada' }`.
+
+<Solution>
+
+```ts title="ex_pick.ts"
+function pick<T, K extends keyof T>(object: T, keys: K[]): Pick<T, K> {
+  const result = {} as Pick<T, K>;
+  for (const key of keys) {
+    result[key] = object[key];
+  }
+  return result;
+}
+
+const user = { id: 1, name: "Ada", password: "x" };
+console.log(pick(user, ["id", "name"]));
+```
+
+```text
+{ id: 1, name: 'Ada' }
+```
+
+The result type has no `password`, so reading it later is a compile error.
+
+</Solution>
+
+</Exercise>
+
+## Recap
+
+- `T extends X` requires at least the shape of `X` and keeps the caller's exact type.
+- `keyof T` is the union of property names.
+- `K extends keyof T` with `T[K]` gives key-checked, precisely typed property access.
+
+Next: generic interfaces, aliases and classes.

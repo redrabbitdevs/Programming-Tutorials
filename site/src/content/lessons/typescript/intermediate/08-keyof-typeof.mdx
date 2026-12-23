@@ -1,0 +1,275 @@
+---
+language: typescript
+level: intermediate
+module: Type operators
+order: 8
+title: keyof and typeof types
+description: Derive types from values you already have, so a list of keys or a settings shape is written only once.
+minVersion: "5.0"
+objectives:
+  - Use `typeof` in a type position to get the type of a value
+  - Combine `keyof typeof` to get a union of an object's keys
+  - Keep one source of truth instead of two copies that drift
+estimatedMinutes: 30
+fundamentals: []
+---
+
+Programs often hold the same facts twice: an object of default settings, and a type describing those settings. Sooner or later someone edits one and forgets the other. The type operators let you write the value once and compute the type from it. This lesson assumes [literal types and as const](../../beginner/literal-types/) and [keyof](../generic-constraints/).
+
+## typeof in a type position
+
+JavaScript has a run-time `typeof`, which returns a string such as `"number"`. TypeScript adds a second one that you write where a **type** is expected. It gives the static type of a variable.
+
+```ts title="kt_typeof.ts"
+const defaults = { host: "localhost", port: 8080, secure: false };
+
+type Settings = typeof defaults;
+
+const staging: Settings = {
+  host: "staging.example",
+  port: 443,
+  secure: true,
+};
+
+console.log(typeof defaults);
+console.log(staging.port);
+```
+
+`Settings` is `{ host: string; port: number; secure: boolean }`. The `console.log` line uses the JavaScript operator, which only says `object`.
+
+```bash frame="terminal"
+node kt_typeof.ts
+```
+
+```text
+object
+443
+```
+
+Add a property to `defaults` and every `Settings` value must now have it:
+
+```ts title="kt_missing.ts"
+const defaults = { host: "localhost", port: 8080, retries: 3 };
+type Settings = typeof defaults;
+
+const staging: Settings = { host: "staging.example", port: 443 };
+console.log(staging.host);
+```
+
+The compiler points at the copy that is out of date.
+
+```bash frame="terminal"
+npx tsc --noEmit --ignoreConfig --pretty false kt_missing.ts
+```
+
+```text
+kt_missing.ts(4,7): error TS2741: Property 'retries' is missing in type '{ host: string; port: number; }' but required in type '{ host: string; port: number; retries: number; }'.
+```
+
+## keyof typeof
+
+`keyof` needs a type, and an object is a value. So take its type first. `keyof typeof sizes` reads right to left: the type of `sizes`, then its keys.
+
+```ts title="kt_keys.ts"
+const sizes = { small: 250, medium: 350, large: 450 };
+
+type Size = keyof typeof sizes;
+
+function volume(size: Size): number {
+  return sizes[size];
+}
+
+console.log(volume("medium"));
+console.log(Object.keys(sizes));
+```
+
+`Size` is `"small" | "medium" | "large"`, and `sizes[size]` is safe for every one of them.
+
+```bash frame="terminal"
+node kt_keys.ts
+```
+
+```text
+350
+[ 'small', 'medium', 'large' ]
+```
+
+`Object.keys` returns `string[]`, not `Size[]`, because an object may have more properties than its type lists. Here is what happens if you use a plain string as a key:
+
+```ts title="kt_string_key.ts"
+const sizes = { small: 250, large: 450 };
+
+function volume(size: string): number {
+  return sizes[size];
+}
+
+console.log(volume("small"));
+```
+
+A `string` could be anything.
+
+```bash frame="terminal"
+npx tsc --noEmit --ignoreConfig --pretty false kt_string_key.ts
+```
+
+```text
+kt_string_key.ts(4,10): error TS7053: Element implicitly has an 'any' type because expression of type 'string' can't be used to index type '{ small: number; large: number; }'.
+  No index signature with a parameter of type 'string' was found on type '{ small: number; large: number; }'.
+```
+
+To accept any string safely, write a [type predicate](../type-predicates/) that checks it:
+
+```ts title="kt_guard.ts"
+const sizes = { small: 250, large: 450 };
+type Size = keyof typeof sizes;
+
+function isSize(text: string): text is Size {
+  return Object.hasOwn(sizes, text);
+}
+
+for (const word of ["small", "huge", "toString"]) {
+  console.log(word, isSize(word) ? sizes[word] : "unknown");
+}
+```
+
+`Object.hasOwn` ignores inherited names such as `toString`, which the `in` operator would accept.
+
+```bash frame="terminal"
+node kt_guard.ts
+```
+
+```text
+small 250
+huge unknown
+toString unknown
+```
+
+## typeof with functions
+
+`typeof` also works on a function, giving its whole signature.
+
+```ts title="kt_function.ts"
+function format(label: string, value: number): string {
+  return `${label}=${value}`;
+}
+
+const shout: typeof format = (label, value) =>
+  format(label, value).toUpperCase();
+
+console.log(shout("size", 3));
+```
+
+The arrow function's parameters get their types from `format`.
+
+```bash frame="terminal"
+node kt_function.ts
+```
+
+```text
+SIZE=3
+```
+
+Only names and property accesses may follow the type-level `typeof`. `typeof format("a", 1)` is a syntax error.
+
+## Common pitfalls
+
+- **Forgetting `typeof`.** `keyof sizes` is an error, because `sizes` is a value.
+- **Losing literals.** The type of `{ mode: "dev" }` has `mode: string`. Add `as const` to the value to keep `"dev"`.
+- **Deriving what should be designed.** A public API type written by hand is documentation. Derive when the value really is the source.
+
+<Exercise title="Config keys">
+
+From `const defaults = { theme: "dark", size: 14 }`, derive `Key` and write `show(key: Key)`, which prints `key: value`. Call it for both keys. Expected output: `theme: dark`, then `size: 14`.
+
+<Solution>
+
+```ts title="ex_show.ts"
+const defaults = { theme: "dark", size: 14 };
+type Key = keyof typeof defaults;
+
+function show(key: Key): void {
+  console.log(`${key}: ${defaults[key]}`);
+}
+
+show("theme");
+show("size");
+```
+
+```text
+theme: dark
+size: 14
+```
+
+A new setting becomes a valid `Key` with no other change.
+
+</Solution>
+
+</Exercise>
+
+<Exercise title="Commands as keys">
+
+Make an object `commands` with the functions `hello` (returns `"hi"`) and `bye` (returns `"later"`). Write `run(name: keyof typeof commands): string` and print both results. Expected output: `hi`, then `later`.
+
+<Solution>
+
+```ts title="ex_commands.ts"
+const commands = {
+  hello: () => "hi",
+  bye: () => "later",
+};
+
+function run(name: keyof typeof commands): string {
+  return commands[name]();
+}
+
+console.log(run("hello"));
+console.log(run("bye"));
+```
+
+```text
+hi
+later
+```
+
+`run("quit")` would not compile.
+
+</Solution>
+
+</Exercise>
+
+<Exercise title="A safe lookup from input">
+
+With `const prices = { tea: 2, coffee: 3 }`, write a guard `isItem` and print the price for each of `"tea"` and `"cake"`, or `none`. Expected output: `2`, then `none`.
+
+<Solution>
+
+```ts title="ex_prices.ts"
+const prices = { tea: 2, coffee: 3 };
+
+function isItem(text: string): text is keyof typeof prices {
+  return Object.hasOwn(prices, text);
+}
+
+for (const item of ["tea", "cake"]) {
+  console.log(isItem(item) ? prices[item] : "none");
+}
+```
+
+```text
+2
+none
+```
+
+The guard is the one place where a `string` becomes a key.
+
+</Solution>
+
+</Exercise>
+
+## Recap
+
+- `typeof value` in a type position is the value's static type.
+- `keyof typeof object` is the union of its keys.
+- Derive types from data so there is only one thing to edit.
+
+Next: indexed access types, which look inside a type.
