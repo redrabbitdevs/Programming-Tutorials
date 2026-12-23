@@ -95,7 +95,7 @@ Assumes the JavaScript Beginner level (modules B1 to B6), plus the JavaScript In
 
 ## Intermediate (33 lessons)
 
-### Module I1 - Generics (6)
+### Module I1 - Generics (7)
 
 | slug | title | objectives | key concepts | minVersion | exercise idea |
 |---|---|---|---|---|---|
@@ -105,6 +105,7 @@ Assumes the JavaScript Beginner level (modules B1 to B6), plus the JavaScript In
 | `const-type-parameters` | const type parameters | Infer literal types without `as const` at the call site | `<const T>` (5.0), readonly inference, when to use it | TS 5.0 / Node 22 | A `routes()` helper that keeps exact paths |
 | `noinfer` | Controlling inference with NoInfer | Stop a parameter from widening a type argument | inference candidates, `NoInfer<T>` (5.4), contextual sensitivity and the 6.0 `this`-less change | TS 6.0 / Node 22 | Fix a `createFSM` helper that accepts invalid states |
 | `generic-patterns` | Generic design patterns | Know when generics help and when they hurt | over-generic code, returning `T` vs `unknown`, builders, typed event emitters | TS 5.0 / Node 22 | Typed event emitter where `on("save", cb)` knows the payload |
+| `type-predicates` | Type predicates | Write and recognise custom type guards | `x is T`, inferred type predicates (5.5) for `filter`, `asserts x is T` | TS 5.5 / Node 22 | `arr.filter(x => x !== null)` with and without 5.5 inference |
 
 ### Module I2 - Type operators (6)
 
@@ -127,11 +128,10 @@ Assumes the JavaScript Beginner level (modules B1 to B6), plus the JavaScript In
 | `enum-alternatives` | Enums and their erasable alternatives | Read enums and write the modern replacement | `enum` and `const enum` (not erasable; read, do not write), union-of-literals, `as const` objects plus `(typeof X)[keyof typeof X]` | TS 5.8 / Node 22 | Convert 3 enums to `as const` objects; the enum file is type-check only |
 | `utility-type-recipes` | Utility type recipes | Combine operators into useful helpers | `DeepReadonly`, `ValueOf`, `RequireAtLeastOne`, `Prettify`, when a recipe is too clever | TS 5.0 / Node 22 | Build and test 4 helpers with `@ts-expect-error` assertions |
 
-### Module I4 - Narrowing and safety in depth (5)
+### Module I4 - Narrowing and safety in depth (4)
 
 | slug | title | objectives | key concepts | minVersion | exercise idea |
 |---|---|---|---|---|---|
-| `type-predicates` | Type predicates | Write and recognise custom type guards | `x is T`, inferred type predicates (5.5) for `filter`, `asserts x is T` | TS 5.5 / Node 22 | `arr.filter(x => x !== null)` with and without 5.5 inference |
 | `control-flow-analysis` | Control-flow analysis in depth | Predict what the compiler knows where | narrowing in closures after last assignment (5.4), constant indexed access (5.5), never-initialised variables (5.7), aliased conditions | TS 5.7 / Node 22 | Explain 6 surprising narrowing results |
 | `unknown-at-boundaries` | Validating unknown data | Turn untrusted input into typed values | `JSON.parse` returns `any`, `unknown` at boundaries, hand-written validators, schema libraries (Zod, Valibot) named only, "parse, don't validate" [JS:json-js] [F:clean-code-and-security-basics] | TS 5.5 / Node 22 | Validate a config file into a typed object |
 | `errors-and-catch` | Typing errors | Handle errors without `any` | `useUnknownInCatchVariables` (strict), `instanceof Error`, `cause` [JS:errors-basics-js], `Result` types vs exceptions, `Error.isError` (Node 24) | TS 6.0 / Node 22 | Rewrite throwing code to return `Result<T, E>` |
@@ -249,10 +249,10 @@ and performance claim before writing.**
 ## Counts
 
 - Beginner 32 (B1 5, B2 6, B3 5, B4 6, B5 5, B6 5).
-- Intermediate 33 (I1 6, I2 6, I3 5, I4 5, I5 6, I6 5).
+- Intermediate 33 (I1 7, I2 6, I3 5, I4 4, I5 6, I6 5).
 - Advanced 21 (A1 6, A2 5, A3 5, A4 5).
 - Expert 15 (E1 5, E2 5, E3 5).
-- **Total 101 lessons in 19 modules**, every module 5 to 8 lessons.
+- **Total 101 lessons in 19 modules**, every module 5 to 8 lessons except I4 (4).
 
 ---
 

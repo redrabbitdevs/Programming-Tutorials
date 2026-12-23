@@ -1,0 +1,255 @@
+---
+language: typescript
+level: intermediate
+module: Type operators
+order: 13
+title: Template literal types
+description: Describe string patterns in the type system, build event names from a list, and take strings apart.
+minVersion: "5.0"
+objectives:
+  - Write a type such as `` `on${string}` ``
+  - Build unions of strings from smaller unions
+  - Split a string type with `infer`
+estimatedMinutes: 35
+fundamentals: []
+---
+
+Many strings follow a rule: a CSS length ends in `px`, a handler starts with `on`. A **template literal type** writes that rule with the backtick syntax of [template strings](../../../javascript/beginner/strings-js/), with types in the holes.
+
+## Patterns
+
+```ts title="tl_pattern.ts"
+type Pixels = `${number}px`;
+
+const width: Pixels = "20px";
+const height: Pixels = "tall";
+
+console.log(width, height);
+```
+
+`${number}` accepts any text that reads as a number.
+
+```bash frame="terminal"
+npx tsc --noEmit --ignoreConfig --pretty false tl_pattern.ts
+```
+
+```text
+tl_pattern.ts(4,7): error TS2322: Type '"tall"' is not assignable to type '`${number}px`'.
+```
+
+## Unions multiply
+
+Put unions in the holes and you get every combination.
+
+```ts title="tl_union.ts"
+type Size = "sm" | "lg";
+type Color = "red" | "blue";
+type ClassName = `btn-${Size}-${Color}`;
+
+const all: ClassName[] = [
+  "btn-sm-red",
+  "btn-sm-blue",
+  "btn-lg-red",
+  "btn-lg-blue",
+];
+
+console.log(all.length);
+```
+
+Two sizes times two colours is four strings. Large unions multiply quickly, and the compiler gives up with an error past 100,000 members.
+
+```bash frame="terminal"
+node tl_union.ts
+```
+
+```text
+4
+```
+
+## String helpers
+
+Four built-in types change the case of a string type: `Uppercase`, `Lowercase`, `Capitalize` and `Uncapitalize`. Here they build event names from a list of keys.
+
+```ts title="tl_events.ts"
+const fields = ["name", "email"] as const;
+
+type Field = (typeof fields)[number];
+type EventName = `on${Capitalize<Field>}Change`;
+
+const handlers: Record<EventName, () => string> = {
+  onNameChange: () => "name changed",
+  onEmailChange: () => "email changed",
+};
+
+console.log(handlers.onEmailChange());
+```
+
+Add `"age"` to the list and `handlers` fails to compile until you add `onAgeChange`.
+
+```bash frame="terminal"
+node tl_events.ts
+```
+
+```text
+email changed
+```
+
+The helpers change types only. To produce the string at run time you need the JavaScript method too:
+
+```ts title="tl_runtime.ts"
+function eventName<F extends string>(field: F): `on${Capitalize<F>}` {
+  const head = field.charAt(0).toUpperCase();
+  return `on${head}${field.slice(1)}` as `on${Capitalize<F>}`;
+}
+
+const saved: "onSave" = eventName("save");
+console.log(saved);
+```
+
+The `as` states that the run-time code matches the type, so check it yourself.
+
+```bash frame="terminal"
+node tl_runtime.ts
+```
+
+```text
+onSave
+```
+
+## Taking strings apart
+
+With [`infer`](../infer-keyword/) a template pattern also parses. This type splits at each dot, calling itself on the rest.
+
+```ts title="tl_split.ts"
+type Split<S extends string> =
+  S extends `${infer Head}.${infer Rest}` ? [Head, ...Split<Rest>] : [S];
+
+const parts: Split<"app.server.port"> = ["app", "server", "port"];
+
+console.log(parts);
+```
+
+Each `infer` before a literal separator takes the shortest text up to it.
+
+```bash frame="terminal"
+node tl_split.ts
+```
+
+```text
+[ 'app', 'server', 'port' ]
+```
+
+With two `infer` holes side by side, the first takes one character. <Since v="7.0" /> a "character" here is a whole code point, so an emoji comes out in one piece. Earlier versions split it into two halves of a UTF-16 pair ([TypeScript 7 change list](https://github.com/microsoft/typescript-go/blob/main/CHANGES.md)).
+
+```ts title="tl_emoji.ts"
+type First<S> = S extends `${infer Head}${infer _Rest}` ? Head : never;
+
+const face: First<"😀!"> = "😀";
+console.log(face);
+```
+
+On 6.0 the same line is a type error.
+
+```bash frame="terminal"
+node tl_emoji.ts
+```
+
+```text
+😀
+```
+
+## Common pitfalls
+
+- **Validating user input with a type.** The type does not exist at run time. Check the string and use a [type predicate](../type-predicates/).
+- **Widened variables.** `let w = "20px"` is a `string`, which does not fit `Pixels`. Use `const` or annotate.
+- **Over-precise patterns.** A type describing every valid colour code is slow to check and gives unreadable errors.
+
+<Exercise title="A version tag">
+
+Declare a type `Tag` for strings shaped like `v<number>.<number>`. Write `isTag(text: string): text is Tag` using a regular expression, and test `v1.2` and `1.2`. Expected output: `true`, then `false`.
+
+<Solution>
+
+```ts title="ex_tag.ts"
+type Tag = `v${number}.${number}`;
+
+function isTag(text: string): text is Tag {
+  return /^v\d+\.\d+$/.test(text);
+}
+
+console.log(isTag("v1.2"));
+console.log(isTag("1.2"));
+```
+
+```text
+true
+false
+```
+
+The regular expression does the run-time work that the type describes.
+
+</Solution>
+
+</Exercise>
+
+<Exercise title="HTTP routes">
+
+With `Method = "GET" | "POST"` and `Path = "/users" | "/books"`, declare `Route` as `"METHOD path"`. Write a `Record<Route, number>` of hit counts, all zero, and print how many keys it has. Expected output: `4`.
+
+<Solution>
+
+```ts title="ex_routes.ts"
+type Method = "GET" | "POST";
+type Path = "/users" | "/books";
+type Route = `${Method} ${Path}`;
+
+const hits: Record<Route, number> = {
+  "GET /users": 0,
+  "GET /books": 0,
+  "POST /users": 0,
+  "POST /books": 0,
+};
+
+console.log(Object.keys(hits).length);
+```
+
+```text
+4
+```
+
+A missing combination is a compile error.
+
+</Solution>
+
+</Exercise>
+
+<Exercise title="Domain of an address">
+
+Write `Domain<S>` that gives the part after `@`, or `never`. Assign it for `"ada@example.org"` and print the value. Expected output: `example.org`.
+
+<Solution>
+
+```ts title="ex_domain.ts"
+type Domain<S> = S extends `${string}@${infer D}` ? D : never;
+
+const domain: Domain<"ada@example.org"> = "example.org";
+console.log(domain);
+```
+
+```text
+example.org
+```
+
+`${string}` matches the part you do not need to name.
+
+</Solution>
+
+</Exercise>
+
+## Recap
+
+- Template literal types describe string patterns, and unions in the holes multiply.
+- `Capitalize` and friends change string types, never run-time strings.
+- `infer` splits a string type. <Since v="7.0" /> by code point.
+
+This completes the type operators module.

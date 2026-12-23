@@ -1,0 +1,311 @@
+---
+language: typescript
+level: intermediate
+module: Generics
+order: 3
+title: Generic interfaces, aliases and classes
+description: Give types their own parameters to build reusable containers such as a Result and a Stack.
+minVersion: "5.0"
+objectives:
+  - Declare a generic type alias and interface
+  - Write a generic class
+  - Give a type parameter a default
+estimatedMinutes: 30
+fundamentals: []
+---
+
+[Generic functions](../generic-functions/) take type parameters, and so can types. `Array<string>` and `Map<string, number>` are generic types you have already used. This lesson writes your own, on top of [interfaces and aliases](../../beginner/interfaces-vs-aliases/) and [classes](../../beginner/classes-in-typescript/).
+
+## A generic alias
+
+Add the parameter after the type's name, then use it in the body.
+
+```ts title="gt_box.ts"
+type Box<T> = { value: T };
+
+const count: Box<number> = { value: 3 };
+const label: Box<string> = { value: "three" };
+
+function unwrap<T>(box: Box<T>): T {
+  return box.value;
+}
+
+console.log(unwrap(count) + 1);
+console.log(unwrap(label).length);
+```
+
+`Box<number>` and `Box<string>` are different types made from one definition. `unwrap` is a generic function over a generic type.
+
+```bash frame="terminal"
+node gt_box.ts
+```
+
+```text
+4
+5
+```
+
+A generic type needs its argument. Writing `Box` alone is an error:
+
+```ts title="gt_box_bad.ts"
+type Box<T> = { value: T };
+
+const count: Box = { value: 3 };
+console.log(count.value);
+```
+
+Unlike a function call, an annotation does not infer it.
+
+```bash frame="terminal"
+npx tsc --noEmit --ignoreConfig --pretty false gt_box_bad.ts
+```
+
+```text
+gt_box_bad.ts(3,14): error TS2314: Generic type 'Box' requires 1 type argument(s).
+```
+
+## Result, with a default
+
+A function that can fail can return either a value or an error as data. This is a [discriminated union](../../beginner/discriminated-unions/) with two parameters. `E = Error` is a **default**: it applies when you give only `T`.
+
+```ts title="gt_result.ts"
+type Result<T, E = Error> =
+  | { ok: true; value: T }
+  | { ok: false; error: E };
+
+function half(n: number): Result<number, string> {
+  return n % 2 === 0
+    ? { ok: true, value: n / 2 }
+    : { ok: false, error: `${n} is odd` };
+}
+
+for (const n of [8, 3]) {
+  const result = half(n);
+  console.log(result.ok ? result.value : result.error);
+}
+```
+
+Checking `ok` narrows the union, so `value` and `error` are each available only where they exist.
+
+```bash frame="terminal"
+node gt_result.ts
+```
+
+```text
+4
+3 is odd
+```
+
+## A generic interface
+
+Interfaces take parameters the same way. A class can then implement the interface for one specific type.
+
+```ts title="gt_interface.ts"
+interface Comparer<T> {
+  compare(a: T, b: T): number;
+}
+
+const byLength: Comparer<string> = {
+  compare: (a, b) => a.length - b.length,
+};
+
+const words = ["ccc", "a", "bb"];
+console.log(words.toSorted(byLength.compare));
+```
+
+Because the annotation says `Comparer<string>`, `a` and `b` are typed as `string` without annotations.
+
+```bash frame="terminal"
+node gt_interface.ts
+```
+
+```text
+[ 'a', 'bb', 'ccc' ]
+```
+
+## A generic class
+
+The class declares `T` once, and every member can use it. `#items` is the [private field syntax](../../../javascript/intermediate/private-and-static/) of JavaScript.
+
+```ts title="gt_stack.ts"
+class Stack<T> {
+  #items: T[] = [];
+
+  push(item: T): void {
+    this.#items.push(item);
+  }
+
+  pop(): T | undefined {
+    return this.#items.pop();
+  }
+
+  get size(): number {
+    return this.#items.length;
+  }
+}
+```
+
+You choose `T` when you construct it.
+
+```ts title="gt_stack.ts (continued)"
+const undo = new Stack<string>();
+undo.push("type a");
+undo.push("type b");
+
+console.log(undo.pop());
+console.log(undo.size);
+```
+
+```bash frame="terminal"
+node gt_stack.ts
+```
+
+```text
+type b
+1
+```
+
+Without `<string>` there is nothing to infer from, so `T` becomes `unknown` and every popped value is `unknown`. When the constructor takes a `T`, inference works and you can leave it out. The data structures themselves are covered in [data structures in JavaScript](../../../javascript/intermediate/data-structures-js/).
+
+## Defaults
+
+A default also works on a class or interface. Parameters with defaults must come after those without.
+
+```ts title="gt_default.ts"
+class Tag<T = string> {
+  readonly value: T;
+  constructor(value: T) {
+    this.value = value;
+  }
+}
+
+const plain: Tag = new Tag("new");
+const numbered: Tag<number> = new Tag(5);
+
+console.log(plain.value.toUpperCase(), numbered.value.toFixed(1));
+```
+
+The annotation `Tag` means `Tag<string>`.
+
+```bash frame="terminal"
+node gt_default.ts
+```
+
+```text
+NEW 5.0
+```
+
+## Common pitfalls
+
+- **Using the class parameter in a `static` member.** Static members belong to the class itself, which has no `T`, so this is error TS2302.
+- **Expecting a run-time check.** `new Stack<string>()` does not stop JavaScript code from pushing a number. Types are erased.
+- **Too many parameters.** `Store<K, V, E, O>` is hard to read. Fix the types that never vary.
+
+<Exercise title="A queue">
+
+Write a generic `Queue<T>` with `add(item)` and `next()`, first in, first out. Add `"a"` and `"b"`, then print `next()` three times. Expected output: `a`, `b`, `undefined`.
+
+<Solution>
+
+```ts title="ex_queue.ts"
+class Queue<T> {
+  #items: T[] = [];
+
+  add(item: T): void {
+    this.#items.push(item);
+  }
+
+  next(): T | undefined {
+    return this.#items.shift();
+  }
+}
+
+const queue = new Queue<string>();
+queue.add("a");
+queue.add("b");
+console.log(queue.next());
+console.log(queue.next());
+console.log(queue.next());
+```
+
+```text
+a
+b
+undefined
+```
+
+`shift` removes from the front, and returns `undefined` when the array is empty.
+
+</Solution>
+
+</Exercise>
+
+<Exercise title="Map over a Result">
+
+Using the `Result<T, E>` type above, write `mapResult<T, U, E>(result, change)` that applies `change` to the value and passes an error through. Double a success of `4` and a failure `"no"`. Expected output: `{ ok: true, value: 8 }`, then `{ ok: false, error: 'no' }`.
+
+<Solution>
+
+```ts title="ex_map_result.ts"
+type Result<T, E> = { ok: true; value: T } | { ok: false; error: E };
+
+function mapResult<T, U, E>(
+  result: Result<T, E>,
+  change: (value: T) => U,
+): Result<U, E> {
+  return result.ok ? { ok: true, value: change(result.value) } : result;
+}
+
+function check(n: number): Result<number, string> {
+  return n > 0 ? { ok: true, value: n } : { ok: false, error: "no" };
+}
+
+console.log(mapResult(check(4), (n) => n * 2));
+console.log(mapResult(check(0), (n) => n * 2));
+```
+
+```text
+{ ok: true, value: 8 }
+{ ok: false, error: 'no' }
+```
+
+In the false branch `result` has no `value`, so it already fits `Result<U, E>`.
+
+</Solution>
+
+</Exercise>
+
+<Exercise title="A pair with a default">
+
+Declare `type Pair<A, B = A> = [A, B]`. Make a `Pair<number>` and a `Pair<string, boolean>` and print both. Expected output: `[ 1, 2 ]`, then `[ 'on', true ]`.
+
+<Solution>
+
+```ts title="ex_pair_default.ts"
+type Pair<A, B = A> = [A, B];
+
+const point: Pair<number> = [1, 2];
+const flag: Pair<string, boolean> = ["on", true];
+
+console.log(point);
+console.log(flag);
+```
+
+```text
+[ 1, 2 ]
+[ 'on', true ]
+```
+
+A default may refer to an earlier parameter.
+
+</Solution>
+
+</Exercise>
+
+## Recap
+
+- Types, interfaces and classes take type parameters: `Box<T>`, `class Stack<T>`.
+- Annotations need the argument unless the parameter has a default.
+- A class infers `T` from constructor arguments, and otherwise you write it after `new Stack`.
+
+Next: `const` type parameters, which keep literal types.
