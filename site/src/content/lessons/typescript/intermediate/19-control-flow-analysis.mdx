@@ -1,0 +1,300 @@
+---
+language: typescript
+level: intermediate
+module: Narrowing and safety in depth
+order: 19
+title: Control-flow analysis in depth
+description: Predict what the compiler knows at each line, including inside closures, and where it is wrong.
+minVersion: "5.0"
+objectives:
+  - Explain narrowing through assignments and aliased conditions
+  - Predict when narrowing survives inside a callback
+  - Spot the cases where the compiler trusts too much
+estimatedMinutes: 35
+fundamentals: []
+---
+
+The compiler follows each path through your code and records what every variable can be at every point. That is **control-flow analysis**. You used it in [narrowing basics](../../beginner/narrowing-basics/). This lesson covers its edges.
+
+## Assignments narrow
+
+A declared type says what a variable may ever hold. Each assignment narrows it from there.
+
+```ts title="cf_assign.ts"
+let id: string | number;
+
+id = "a7";
+console.log(id.toUpperCase());
+
+id = 7;
+console.log(id.toFixed(1));
+```
+
+```bash frame="terminal"
+node cf_assign.ts
+```
+
+```text
+A7
+7.0
+```
+
+## Never-assigned variables
+
+<Since v="5.7" />, reading a variable that is declared and never assigned anywhere is an error, even from inside another function ([5.7 release notes](https://www.typescriptlang.org/docs/handbook/release-notes/typescript-5-7.html)).
+
+```ts title="cf_never_set.ts"
+let total: number;
+
+function report(): string {
+  return `total: ${total}`;
+}
+
+console.log(report());
+export {};
+```
+
+Earlier versions accepted this, and it prints `total: undefined`.
+
+```bash frame="terminal"
+npx tsc --noEmit --ignoreConfig --pretty false cf_never_set.ts
+```
+
+```text
+cf_never_set.ts(4,20): error TS2454: Variable 'total' is used before being assigned.
+```
+
+## Aliased conditions
+
+You can store a check in a `const` and test that later. Destructuring a discriminant works the same way.
+
+```ts title="cf_alias.ts"
+function measure(value: string | number[]): number {
+  const isText = typeof value === "string";
+
+  if (isText) {
+    return value.length;
+  }
+  return value.reduce((sum, n) => sum + n, 0);
+}
+
+console.log(measure("abc"), measure([1, 2]));
+```
+
+The compiler remembers that `isText` stands for `typeof value === "string"`.
+
+```bash frame="terminal"
+node cf_alias.ts
+```
+
+```text
+3 3
+```
+
+This needs `isText` to be a `const`, and `value` to be a parameter or variable that is not reassigned in between.
+
+## Closures
+
+A callback runs later, when the variable might hold something else. <Since v="5.4" />, narrowing still applies inside a function created **after the last assignment** ([5.4 release notes](https://www.typescriptlang.org/docs/handbook/release-notes/typescript-5-4.html)).
+
+```ts title="cf_closure.ts"
+function greeter(name?: string): () => string {
+  name ??= "friend";
+  return () => name.toUpperCase();
+}
+
+console.log(greeter()());
+```
+
+```bash frame="terminal"
+node cf_closure.ts
+```
+
+```text
+FRIEND
+```
+
+One assignment anywhere after the closure is created removes the guarantee:
+
+```ts title="cf_reassigned.ts"
+function greeter(name?: string): () => string {
+  name ??= "friend";
+  const greet = () => name.toUpperCase();
+  name = undefined;
+  return greet;
+}
+
+console.log(typeof greeter());
+```
+
+```bash frame="terminal"
+npx tsc --noEmit --ignoreConfig --pretty false cf_reassigned.ts
+```
+
+```text
+cf_reassigned.ts(3,23): error TS18048: 'name' is possibly 'undefined'.
+```
+
+Copy the narrowed value into a `const` to keep it.
+
+## Indexed access
+
+<Since v="5.5" />, a check on `obj[key]` narrows later uses when both `obj` and `key` are never reassigned ([5.5 release notes](https://www.typescriptlang.org/docs/handbook/release-notes/typescript-5-5.html)).
+
+```ts title="cf_index.ts"
+function shout(words: Record<string, unknown>, key: string): string {
+  if (typeof words[key] === "string") {
+    return words[key].toUpperCase();
+  }
+  return "?";
+}
+
+console.log(shout({ a: "hi" }, "a"), shout({ a: 1 }, "a"));
+```
+
+```bash frame="terminal"
+node cf_index.ts
+```
+
+```text
+HI ?
+```
+
+## Where the compiler trusts too much
+
+A function call might change a property, but the compiler keeps the narrowing across it. Assuming otherwise would make most code unusable.
+
+```ts title="cf_property.ts"
+type Job = { result: string | null };
+
+function clear(job: Job): void {
+  job.result = null;
+}
+
+const job: Job = { result: "done" };
+
+if (job.result !== null) {
+  clear(job);
+  try {
+    console.log(job.result.length);
+  } catch (error) {
+    console.log((error as Error).name);
+  }
+}
+```
+
+This type-checks. After `clear(job)`, the type still says `string` and the value is `null`.
+
+```bash frame="terminal"
+node cf_property.ts
+```
+
+```text
+TypeError
+```
+
+Read a shared property into a local `const` before calling anything that might write to it.
+
+## Common pitfalls
+
+- **Expecting narrowing to follow a method call.** `if (map.has(k))` does not narrow `map.get(k)`. Call `get` once and check the result.
+- **`let` for stored conditions.** Only `const` aliases narrow.
+- **Believing a narrowed property forever.** It is true at the check, not necessarily after other code runs.
+
+<Exercise title="Destructured discriminant">
+
+For circles (`r`) and squares (`side`), write `area` that destructures `kind` first and then reads `shape.r` or `shape.side`. Round with `3.14` for circles. Call it with radius 1 and side 3. Expected output: `3 9`.
+
+<Solution>
+
+```ts title="ex_alias.ts"
+type Shape = { kind: "circle"; r: number } | { kind: "square"; side: number };
+
+function area(shape: Shape): number {
+  const { kind } = shape;
+  if (kind === "circle") {
+    return Math.round(3.14 * shape.r ** 2);
+  }
+  return shape.side ** 2;
+}
+
+console.log(area({ kind: "circle", r: 1 }), area({ kind: "square", side: 3 }));
+```
+
+```text
+3 9
+```
+
+Narrowing `kind` also narrows `shape`, because they are linked.
+
+</Solution>
+
+</Exercise>
+
+<Exercise title="Take a snapshot">
+
+Write `finish(job, after)` that returns the length of `job.result`, or `0` if `null`, calling `after()` before measuring. Make `after` set the result to `null`. It must not crash. Print the return value and the final result for `"done"`. Expected output: `4 null`.
+
+<Solution>
+
+```ts title="ex_snapshot.ts"
+type Job = { result: string | null };
+
+function finish(job: Job, after: () => void): number {
+  const { result } = job;
+  if (result === null) return 0;
+  after();
+  return result.length;
+}
+
+const job: Job = { result: "done" };
+console.log(finish(job, () => (job.result = null)), job.result);
+```
+
+```text
+4 null
+```
+
+The local `result` cannot be changed by `after`.
+
+</Solution>
+
+</Exercise>
+
+<Exercise title="Through a loop">
+
+Write `join(input: (string | null)[])` that keeps the last non-null string in a `let` and returns it uppercased, or `"none"`. Test `["a", null, "b", null]` and `[null]`. Expected output: `B`, then `none`.
+
+<Solution>
+
+```ts title="ex_loop.ts"
+function join(input: (string | null)[]): string {
+  let last: string | undefined;
+  for (const item of input) {
+    if (item !== null) last = item;
+  }
+  return last?.toUpperCase() ?? "none";
+}
+
+console.log(join(["a", null, "b", null]));
+console.log(join([null]));
+```
+
+```text
+B
+none
+```
+
+After the loop the compiler knows `last` is `string | undefined`, because either path is possible.
+
+</Solution>
+
+</Exercise>
+
+## Recap
+
+- Assignments and checks narrow along each path, and `const` aliases keep a check.
+- Closures keep narrowing only when nothing assigns the variable afterwards.
+- Property narrowing survives function calls, even when it should not.
+
+Next: data from outside, where there is nothing to narrow yet.

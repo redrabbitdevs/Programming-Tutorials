@@ -1,0 +1,250 @@
+---
+language: typescript
+level: intermediate
+module: Narrowing and safety in depth
+order: 20
+title: Validating unknown data
+description: Treat outside input as unknown and parse it into typed values with code that really checks.
+minVersion: "5.0"
+objectives:
+  - Explain why `JSON.parse` is a hole in type safety
+  - Write a validator that turns `unknown` into a typed object
+  - Report which field was wrong
+estimatedMinutes: 35
+fundamentals: ["fundamentals/beginner/28-clean-code-and-security-basics"]
+---
+
+Types describe your code. They say nothing about a file, a request body or an environment variable, which arrive at run time from somewhere else. The line where such data enters is a **boundary**, and it needs real checks.
+
+## JSON.parse returns any
+
+[`JSON.parse`](../../../javascript/beginner/json-js/) is typed to return `any`, which switches checking off for everything that touches the result.
+
+```ts title="ub_any.ts"
+const user = JSON.parse('{"nmae": "Ada"}');
+
+try {
+  console.log(user.name.toUpperCase());
+} catch (error) {
+  console.log((error as Error).name);
+}
+```
+
+The data has a typo, the compiler sees nothing wrong, and the failure happens far from its cause.
+
+```bash frame="terminal"
+node ub_any.ts
+```
+
+```text
+TypeError
+```
+
+## Say unknown
+
+Annotate the result as [`unknown`](../../beginner/any-unknown-never/). Now the compiler insists on a check before any use.
+
+```ts title="ub_unknown.ts"
+const data: unknown = JSON.parse('{"name": "Ada"}');
+
+console.log(data.name);
+```
+
+```bash frame="terminal"
+npx tsc --noEmit --ignoreConfig --pretty false ub_unknown.ts
+```
+
+```text
+ub_unknown.ts(3,13): error TS18046: 'data' is of type 'unknown'.
+```
+
+## Parse, don't validate
+
+A function that returns `boolean` checks and then forgets. A **parser** takes `unknown` and returns a typed value, or throws. After it, the rest of the program can rely on the type.
+
+```ts title="ub_parse.ts"
+export type User = { name: string; age: number };
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null;
+}
+
+export function parseUser(value: unknown): User {
+  if (!isRecord(value)) throw new Error("user: expected an object");
+  const { name, age } = value;
+  if (typeof name !== "string") throw new Error("name: expected a string");
+  if (typeof age !== "number") throw new Error("age: expected a number");
+  return { name, age };
+}
+```
+
+The [type predicate](../type-predicates/) `isRecord` gets from `unknown` to an object whose properties are still `unknown`. Each one is then checked, and only then does the return type hold.
+
+```ts title="ub_use.ts"
+import { parseUser } from "./ub_parse.ts";
+
+const inputs = [
+  '{"name": "Ada", "age": 36, "admin": true}',
+  '{"name": "Lin", "age": "41"}',
+  "null",
+];
+
+for (const text of inputs) {
+  try {
+    console.log(parseUser(JSON.parse(text)));
+  } catch (error) {
+    console.log((error as Error).message);
+  }
+}
+```
+
+The result has exactly the two fields, so the unexpected `admin` is dropped, not carried along.
+
+```bash frame="terminal"
+node ub_use.ts
+```
+
+```text
+{ name: 'Ada', age: 36 }
+age: expected a number
+user: expected an object
+```
+
+Three habits make a parser useful:
+
+- **Name the field** in each error, so the sender can fix it.
+- **Build a new object** from checked values, rather than returning the input with `as User`.
+- **Decide about extras** on purpose: drop them, or reject them.
+
+## Schema libraries
+
+Hand-written parsers grow tedious. Libraries such as Zod and Valibot let you describe a schema once and get both the run-time check and the static type from it. They follow the same shape: `unknown` in, typed value or errors out. Learn the hand-written form first, so you know what the library does.
+
+## Where the boundaries are
+
+`JSON.parse`, `response.json()`, `process.env`, command-line arguments, message handlers and anything read from storage. Inside them, plain types are enough; do not re-check what you have already parsed.
+
+## Common pitfalls
+
+- **`as User` on parsed data.** It silences the compiler and checks nothing.
+- **`typeof x === "object"` alone.** It is true for `null` and for arrays.
+- **Trusting `Number()`.** It returns `NaN` or accepts `""` as `0`. Check the range.
+- **Echoing secrets.** Do not put a whole rejected input in an error message or a log.
+
+<Exercise title="A list of scores">
+
+Write `parseScores(text)` that returns `number[]` and names the bad index. Parse `[3, 4]`, then `[3, "4"]` and print the message. Expected output: `[ 3, 4 ]`, then `[1]: not a number`.
+
+<Solution>
+
+```ts title="ex_list.ts"
+function parseScores(text: string): number[] {
+  const value: unknown = JSON.parse(text);
+  if (!Array.isArray(value)) throw new Error("expected an array");
+  return value.map((item: unknown, i) => {
+    if (typeof item !== "number") throw new Error(`[${i}]: not a number`);
+    return item;
+  });
+}
+
+console.log(parseScores("[3, 4]"));
+try {
+  parseScores('[3, "4"]');
+} catch (error) {
+  console.log((error as Error).message);
+}
+```
+
+```text
+[ 3, 4 ]
+[1]: not a number
+```
+
+`Array.isArray` narrows to `any[]`, so the callback annotates each item `unknown`.
+
+</Solution>
+
+</Exercise>
+
+<Exercise title="A port from the environment">
+
+Write `readPort(env)` using `PORT` with default `"3000"`, accepting integers from 1 to 65535. Call it with no `PORT`, with `"8080"`, then with `"80a"`. Expected output: `3000 8080`, then `PORT: invalid value "80a"`.
+
+<Solution>
+
+```ts title="ex_env.ts"
+function readPort(env: Record<string, string | undefined>): number {
+  const raw = env["PORT"] ?? "3000";
+  const port = Number(raw);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    throw new Error(`PORT: invalid value ${JSON.stringify(raw)}`);
+  }
+  return port;
+}
+
+console.log(readPort({}), readPort({ PORT: "8080" }));
+try {
+  readPort({ PORT: "80a" });
+} catch (error) {
+  console.log((error as Error).message);
+}
+```
+
+```text
+3000 8080
+PORT: invalid value "80a"
+```
+
+Taking the environment as a parameter means a test can pass any object.
+
+</Solution>
+
+</Exercise>
+
+<Exercise title="One of two shapes">
+
+Write `parseShape(value): Shape | null` for `{ kind: "circle", r }` and `{ kind: "square", side }`. Test a circle with an extra property and a square whose side is a string. Expected output: `{ kind: 'circle', r: 2 }`, then `null`.
+
+<Solution>
+
+```ts title="ex_shape.ts"
+type Shape = { kind: "circle"; r: number } | { kind: "square"; side: number };
+
+function parseShape(value: unknown): Shape | null {
+  if (typeof value !== "object" || value === null) return null;
+  if (!("kind" in value)) return null;
+  if (value.kind === "circle" && "r" in value) {
+    return typeof value.r === "number"
+      ? { kind: "circle", r: value.r }
+      : null;
+  }
+  if (value.kind === "square" && "side" in value) {
+    return typeof value.side === "number"
+      ? { kind: "square", side: value.side }
+      : null;
+  }
+  return null;
+}
+
+console.log(parseShape({ kind: "circle", r: 2, extra: 1 }));
+console.log(parseShape({ kind: "square", side: "2" }));
+```
+
+```text
+{ kind: 'circle', r: 2 }
+null
+```
+
+Check the discriminant first, then the fields that belong to it.
+
+</Solution>
+
+</Exercise>
+
+## Recap
+
+- `JSON.parse` returns `any`; annotate it `unknown`.
+- A parser checks once at the boundary and returns a typed value.
+- Rebuild the object from checked fields and name failures.
+
+Next: errors, which also arrive as `unknown`.

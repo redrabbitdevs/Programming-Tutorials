@@ -1,0 +1,279 @@
+---
+language: typescript
+level: intermediate
+module: Narrowing and safety in depth
+order: 21
+title: Typing errors
+description: Narrow caught values, keep the cause, and return failures as typed results when callers must handle them.
+minVersion: "5.0"
+objectives:
+  - Narrow an `unknown` catch variable
+  - Wrap an error and keep its `cause`
+  - Choose between throwing and returning a `Result`
+estimatedMinutes: 35
+fundamentals: ["fundamentals/beginner/12-errors-and-exceptions"]
+---
+
+JavaScript lets you [`throw`](../../../javascript/beginner/errors-basics-js/) any value: an `Error`, a string, `null`. A `catch` block cannot know which it got, and TypeScript says so.
+
+## The catch variable is unknown
+
+Under `strict`, the option `useUnknownInCatchVariables` types `error` as `unknown`.
+
+```ts title="ec_unknown.ts"
+try {
+  JSON.parse("{");
+} catch (error) {
+  console.log(error.message);
+}
+```
+
+```bash frame="terminal"
+npx tsc --noEmit --ignoreConfig --pretty false ec_unknown.ts
+```
+
+```text
+ec_unknown.ts(4,15): error TS18046: 'error' is of type 'unknown'.
+```
+
+Do not annotate it `any` to make this go away. Narrow it:
+
+```ts title="ec_narrow.ts"
+function describe(error: unknown): string {
+  if (error instanceof Error) {
+    return `${error.name}: ${error.message}`;
+  }
+  return `thrown value: ${String(error)}`;
+}
+
+for (const thrown of [new RangeError("too big"), "oops"]) {
+  try {
+    throw thrown;
+  } catch (error) {
+    console.log(describe(error));
+  }
+}
+```
+
+```bash frame="terminal"
+node ec_narrow.ts
+```
+
+```text
+RangeError: too big
+thrown value: oops
+```
+
+`throws` is not part of a function's type. The compiler never tells a caller what might be thrown, so every `catch` has to check.
+
+## Keep the cause
+
+When you rethrow with a better message, pass the original as [`cause`](../../../javascript/intermediate/async-errors/). It is typed `unknown`, so narrow it too.
+
+```ts title="ec_cause.ts"
+class ConfigError extends Error {
+  override name = "ConfigError";
+}
+
+function load(text: string): unknown {
+  try {
+    return JSON.parse(text);
+  } catch (error) {
+    throw new ConfigError("bad config file", { cause: error });
+  }
+}
+
+try {
+  load("{");
+} catch (error) {
+  if (error instanceof ConfigError && error.cause instanceof Error) {
+    console.log(error.message, "<-", error.cause.name);
+  }
+}
+```
+
+`override` marks a property that replaces one from the base class.
+
+```bash frame="terminal"
+node ec_cause.ts
+```
+
+```text
+bad config file <- SyntaxError
+```
+
+## Errors from another realm
+
+`instanceof Error` is false for an error created in another JavaScript realm, such as a `vm` context or an iframe. `Error.isError` <Since v="" label="Node 24" />, an ES2026 addition, checks what the value is instead.
+
+```ts title="ec_is_error.ts"
+import { runInNewContext } from "node:vm";
+
+const foreign: unknown = runInNewContext("new Error('elsewhere')");
+
+console.log(foreign instanceof Error);
+if (Error.isError(foreign)) {
+  console.log(foreign.message);
+}
+```
+
+Its types come from `lib: ["esnext"]` or `target: "esnext"`, which the course config sets.
+
+```bash frame="terminal"
+node ec_is_error.ts
+```
+
+```text
+false
+elsewhere
+```
+
+For errors from your own code, `instanceof` is still right.
+
+## Returning a Result
+
+A thrown error is invisible in the signature. A **Result** puts the failure in the return type, as a [discriminated union](../../beginner/discriminated-unions/).
+
+```ts title="ec_result.ts"
+type Result<T, E> =
+  | { ok: true; value: T }
+  | { ok: false; error: E };
+
+type AgeError = "not-a-number" | "negative";
+
+function parseAge(text: string): Result<number, AgeError> {
+  const age = Number(text);
+  if (Number.isNaN(age)) return { ok: false, error: "not-a-number" };
+  if (age < 0) return { ok: false, error: "negative" };
+  return { ok: true, value: age };
+}
+
+for (const text of ["36", "-1", "x"]) {
+  const result = parseAge(text);
+  console.log(result.ok ? result.value + 1 : result.error);
+}
+```
+
+The caller cannot reach `value` without checking `ok`, and the error type lists every reason.
+
+```bash frame="terminal"
+node ec_result.ts
+```
+
+```text
+37
+negative
+not-a-number
+```
+
+| Situation | Use |
+|---|---|
+| Expected failure the caller should handle (bad input, not found) | `Result` |
+| A bug or broken invariant | `throw` |
+| Many layers that cannot act on it | `throw`, and catch at the top |
+
+Pick one style for each layer of a program, and convert at the edges.
+
+## Common pitfalls
+
+- **`(error as Error).message`.** If a string was thrown, you get `undefined` and lose the information.
+- **An empty `catch`.** Handle the error or let it pass.
+- **Catching what you cannot handle** only to log and rethrow at every level.
+- **A `Result` with `error: unknown`.** The caller learns nothing. Name the cases.
+
+<Exercise title="A message from anything">
+
+Write `messageOf(error: unknown): string` returning the message of an `Error`, a string as it is, and `"unknown error"` otherwise. Map `[new Error("a"), "b", 3]`. Expected output: `[ 'a', 'b', 'unknown error' ]`.
+
+<Solution>
+
+```ts title="ex_message.ts"
+function messageOf(error: unknown): string {
+  if (error instanceof Error) return error.message;
+  if (typeof error === "string") return error;
+  return "unknown error";
+}
+
+console.log([new Error("a"), "b", 3].map(messageOf));
+```
+
+```text
+[ 'a', 'b', 'unknown error' ]
+```
+
+</Solution>
+
+</Exercise>
+
+<Exercise title="Walk the causes">
+
+Write `chain(error)` that returns the messages of an error and all its causes. Build three nested errors and join the messages with ` <- `. Expected output: `save failed <- write failed <- disk full`.
+
+<Solution>
+
+```ts title="ex_chain.ts"
+function chain(error: unknown): string[] {
+  if (!(error instanceof Error)) return [];
+  return [error.message, ...chain(error.cause)];
+}
+
+const root = new Error("disk full");
+const middle = new Error("write failed", { cause: root });
+const top = new Error("save failed", { cause: middle });
+
+console.log(chain(top).join(" <- "));
+```
+
+```text
+save failed <- write failed <- disk full
+```
+
+The recursion stops at the first cause that is not an `Error`.
+
+</Solution>
+
+</Exercise>
+
+<Exercise title="Turn throws into results">
+
+Write a generic `attempt(fn)` that returns `{ ok: true, value }` or `{ ok: false, error: Error }`, wrapping non-errors. Try `JSON.parse` on `[1]` and `[`, printing the value or the error name. Expected output: `[ 1 ]`, then `SyntaxError`.
+
+<Solution>
+
+```ts title="ex_attempt.ts"
+type Result<T> = { ok: true; value: T } | { ok: false; error: Error };
+
+function attempt<T>(fn: () => T): Result<T> {
+  try {
+    return { ok: true, value: fn() };
+  } catch (error) {
+    const wrapped =
+      error instanceof Error ? error : new Error(String(error));
+    return { ok: false, error: wrapped };
+  }
+}
+
+for (const text of ["[1]", "["]) {
+  const result = attempt<unknown>(() => JSON.parse(text));
+  console.log(result.ok ? result.value : result.error.name);
+}
+```
+
+```text
+[ 1 ]
+SyntaxError
+```
+
+One wrapper at the edge converts a throwing API into the style the rest of the code uses.
+
+</Solution>
+
+</Exercise>
+
+## Recap
+
+- Caught values are `unknown`: narrow with `instanceof Error`.
+- Pass `cause` when you wrap.
+- Return a `Result` for failures the caller must handle; throw for bugs.
+
+Next: the types of asynchronous code.

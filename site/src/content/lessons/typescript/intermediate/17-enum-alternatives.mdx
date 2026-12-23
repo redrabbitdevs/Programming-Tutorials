@@ -1,0 +1,267 @@
+---
+language: typescript
+level: intermediate
+module: Utility types and immutability
+order: 17
+title: Enums and their erasable alternatives
+description: Read enum code in existing projects, and write the union and as const object that replace it.
+minVersion: "5.0"
+objectives:
+  - Predict what a numeric and a string enum do at run time
+  - Explain why type stripping rejects `enum`
+  - Replace an enum with a union or an `as const` object
+estimatedMinutes: 35
+fundamentals: []
+---
+
+An **enum** is a TypeScript construct that declares a named set of constants. You will meet it in many codebases, so you need to read it. For new code, this course writes something else.
+
+## Reading an enum
+
+```ts title="en_read.ts"
+enum Level {
+  Low,
+  Medium,
+  High,
+}
+
+enum Color {
+  Red = "red",
+  Green = "green",
+}
+
+console.log(Level.High, Level[2]);
+console.log(Color.Red, Object.values(Color));
+console.log(Object.keys(Level));
+```
+
+A numeric enum counts from `0` and also maps each number back to its name, so `Level[2]` is `"High"`. A string enum has no reverse mapping.
+
+## Why it is not erasable
+
+Every other type syntax you have learned can be deleted to leave valid JavaScript. An `enum` creates an object at run time, so the compiler has to **generate** code for it. Node's [type stripping](../../beginner/running-typescript/) only deletes, and refuses the file. The [`erasableSyntaxOnly`](../../beginner/erasable-syntax/) option <Since v="5.8" /> reports it at compile time:
+
+```bash frame="terminal"
+npx tsc --noEmit --ignoreConfig --pretty false --erasableSyntaxOnly en_read.ts
+```
+
+```text
+en_read.ts(1,6): error TS1294: This syntax is not allowed when 'erasableSyntaxOnly' is enabled.
+en_read.ts(7,6): error TS1294: This syntax is not allowed when 'erasableSyntaxOnly' is enabled.
+```
+
+To run it, emit JavaScript first:
+
+```bash frame="terminal"
+npx tsc --ignoreConfig en_read.ts
+node en_read.js
+```
+
+```text
+2 High
+red [ 'red', 'green' ]
+[ '0', '1', '2', 'Low', 'Medium', 'High' ]
+```
+
+The last line shows the reverse mapping: a numeric enum's object has twice the keys you declared.
+
+You may also see `const enum`, whose members are copied into the places that use them. It is not erasable either, and it causes trouble when files are compiled one at a time ([enum reference](https://www.typescriptlang.org/docs/handbook/enums.html#const-enums)).
+
+## Alternative 1: a union of literals
+
+If the value itself is readable, a [union of literals](../../beginner/literal-types/) is all you need.
+
+```ts title="en_union.ts"
+type Color = "red" | "green";
+
+function paint(color: Color): string {
+  return `painting ${color}`;
+}
+
+console.log(paint("red"));
+```
+
+Callers pass a plain string, the editor completes it, and nothing is added at run time.
+
+```bash frame="terminal"
+node en_union.ts
+```
+
+```text
+painting red
+```
+
+## Alternative 2: an as const object
+
+When you want named members, or a list of them at run time, declare an object with [`as const`](../../beginner/literal-types/) and derive the type from it.
+
+```ts title="en_object.ts"
+const Level = {
+  Low: 0,
+  Medium: 1,
+  High: 2,
+} as const;
+
+type Level = (typeof Level)[keyof typeof Level];
+
+function isUrgent(level: Level): boolean {
+  return level === Level.High;
+}
+
+console.log(isUrgent(Level.High), isUrgent(0));
+console.log(Object.values(Level));
+```
+
+`(typeof Level)[keyof typeof Level]` reads as "the type of every value in `Level`", using [indexed access](../indexed-access-types/). It is `0 | 1 | 2`. A type and a value may share a name, so `Level` works as both.
+
+```bash frame="terminal"
+node en_object.ts
+```
+
+```text
+true false
+[ 0, 1, 2 ]
+```
+
+One difference from an enum: a plain `0` is accepted, because the type is the literal values. Values outside the set are still rejected:
+
+```ts title="en_wrong.ts"
+const Color = { Red: "red", Green: "green" } as const;
+type Color = (typeof Color)[keyof typeof Color];
+
+const a: Color = Color.Red;
+const b: Color = "green";
+const c: Color = "blue";
+
+console.log(a, b, c);
+```
+
+```bash frame="terminal"
+npx tsc --noEmit --ignoreConfig --pretty false en_wrong.ts
+```
+
+```text
+en_wrong.ts(6,7): error TS2322: Type '"blue"' is not assignable to type 'Color'.
+```
+
+## Which to choose
+
+| Need | Write |
+|---|---|
+| A few readable string values | union of literals |
+| Named members, or iteration | `as const` object plus derived type |
+| Keeping an existing codebase's style | leave the enum, if the project compiles with `tsc` |
+
+## Common pitfalls
+
+- **Iterating a numeric enum.** `Object.keys` returns the reverse entries too.
+- **Forgetting `as const`.** Without it the values widen to `number`, and the derived type accepts any number.
+- **Converting a string enum blindly.** An enum member type does not accept the bare string; the union does. Check stored values still match.
+
+<Exercise title="Invoice status">
+
+Replace a string enum `Status` (`Draft`, `Sent`, `Paid`) with an `as const` object. Add a `Record` from each status to the next one or `null`, then walk from `Draft` and print each status. Expected output: `draft`, `sent`, `paid`.
+
+<Solution>
+
+```ts title="ex_status.ts"
+const Status = {
+  Draft: "draft",
+  Sent: "sent",
+  Paid: "paid",
+} as const;
+
+type Status = (typeof Status)[keyof typeof Status];
+
+const next: Record<Status, Status | null> = {
+  draft: Status.Sent,
+  sent: Status.Paid,
+  paid: null,
+};
+
+let step: Status | null = Status.Draft;
+while (step !== null) {
+  console.log(step);
+  step = next[step];
+}
+```
+
+```text
+draft
+sent
+paid
+```
+
+Add a fourth status and the `Record` must be updated before it compiles.
+
+</Solution>
+
+</Exercise>
+
+<Exercise title="Check a status code">
+
+Replace an enum of `Ok = 200` and `NotFound = 404`. Write `isHttp(code: number): code is Http` using the object's values, and test `200` and `418`. Expected output: `known`, then `unknown`.
+
+<Solution>
+
+```ts title="ex_http.ts"
+const Http = { Ok: 200, NotFound: 404 } as const;
+type Http = (typeof Http)[keyof typeof Http];
+
+const codes: readonly number[] = Object.values(Http);
+
+function isHttp(code: number): code is Http {
+  return codes.includes(code);
+}
+
+for (const code of [200, 418]) {
+  console.log(isHttp(code) ? "known" : "unknown");
+}
+```
+
+```text
+known
+unknown
+```
+
+`codes` is widened to `number[]` so that `includes` accepts any number.
+
+</Solution>
+
+</Exercise>
+
+<Exercise title="Bit flags">
+
+Replace a flags enum `Read = 1`, `Write = 2`, `Run = 4`. Write `names(mask)` that lists the names set in the mask, and call it with `Read | Run`. Expected output: `[ 'Read', 'Run' ]`.
+
+<Solution>
+
+```ts title="ex_flags.ts"
+const Permission = { Read: 1, Write: 2, Run: 4 } as const;
+type Name = keyof typeof Permission;
+
+function names(mask: number): Name[] {
+  const all = Object.keys(Permission) as Name[];
+  return all.filter((name) => (mask & Permission[name]) !== 0);
+}
+
+console.log(names(Permission.Read | Permission.Run));
+```
+
+```text
+[ 'Read', 'Run' ]
+```
+
+`Object.keys` is typed `string[]`, so the assertion records what we know: the keys of this constant object.
+
+</Solution>
+
+</Exercise>
+
+## Recap
+
+- Enums generate code, so type stripping and `erasableSyntaxOnly` reject them.
+- A union of literals covers the simple case.
+- An `as const` object with a derived type gives names and a run-time list.
+
+Next: building your own helper types.

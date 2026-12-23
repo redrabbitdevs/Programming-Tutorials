@@ -1,0 +1,297 @@
+---
+language: typescript
+level: intermediate
+module: Utility types and immutability
+order: 15
+title: readonly, as const and immutability
+description: Stop accidental mutation at compile time, and know where the protection ends.
+minVersion: "5.0"
+objectives:
+  - Make arrays, maps and sets read-only in a type
+  - Explain why `readonly` is shallow and does not exist at run time
+  - Combine `as const` and `Object.freeze` with types
+estimatedMinutes: 35
+fundamentals: ["fundamentals/beginner/18-memory-and-references"]
+---
+
+Objects and arrays are shared by reference, so a function that changes one changes it for every holder. JavaScript's answer is to [copy instead of mutate](../../../javascript/beginner/copies-and-references/). TypeScript can enforce that habit. You have seen [the `readonly` modifier](../../beginner/optional-and-readonly-modifiers/) on a property; here is how far it reaches.
+
+## readonly is shallow
+
+```ts title="ro_shallow.ts"
+type Team = { readonly name: string; readonly members: string[] };
+
+const team: Team = { name: "Core", members: ["Ada"] };
+team.members.push("Lin");
+team.name = "Web";
+
+console.log(team);
+```
+
+The `push` is allowed: `readonly members` stops you from replacing the array, not from changing it.
+
+```bash frame="terminal"
+npx tsc --noEmit --ignoreConfig --pretty false ro_shallow.ts
+```
+
+```text
+ro_shallow.ts(5,6): error TS2540: Cannot assign to 'name' because it is a read-only property.
+```
+
+To protect the contents, make the array type read-only too. `readonly string[]` has no `push`, `splice` or index assignment. An update then builds a new value with spread:
+
+```ts title="ro_deep.ts"
+type Team = {
+  readonly name: string;
+  readonly members: readonly string[];
+};
+
+const team: Team = { name: "Core", members: ["Ada"] };
+const bigger: Team = { ...team, members: [...team.members, "Lin"] };
+
+console.log(team.members, bigger.members);
+```
+
+```bash frame="terminal"
+node ro_deep.ts
+```
+
+```text
+[ 'Ada' ] [ 'Ada', 'Lin' ]
+```
+
+A `string[]` can be passed where `readonly string[]` is expected, but not the reverse. So accept `readonly` arrays in parameters: callers with either kind can use your function.
+
+## A read-only view is not a locked object
+
+`Readonly<T>` restricts one reference. It does not stop code that holds another, mutable type for the same object. The compiler even lets you pass a read-only object to a function that writes to it:
+
+```ts title="ro_alias.ts"
+type Counter = { count: number };
+type Frozen = Readonly<Counter>;
+
+function reset(counter: Counter): void {
+  counter.count = 0;
+}
+
+const view: Frozen = { count: 5 };
+reset(view);
+console.log(view.count);
+```
+
+This type-checks and changes the value.
+
+```bash frame="terminal"
+node ro_alias.ts
+```
+
+```text
+0
+```
+
+Read `readonly` as "this code will not write here", checked by convention across your codebase.
+
+## Maps and sets
+
+`ReadonlyMap<K, V>` and `ReadonlySet<T>` are the same kind of view: they have `get`, `has`, `size` and iteration, but no `set`, `add` or `delete`.
+
+```ts title="ro_map.ts"
+const stock = new Map([["tea", 3]]);
+const view: ReadonlyMap<string, number> = stock;
+const tags: ReadonlySet<string> = new Set(["hot"]);
+
+stock.set("cake", 1);
+console.log(view.size, tags.has("hot"));
+view.set("jam", 2);
+```
+
+The owner of `stock` can still add to it, and the view sees the change.
+
+```bash frame="terminal"
+npx tsc --noEmit --ignoreConfig --pretty false ro_map.ts
+```
+
+```text
+ro_map.ts(7,6): error TS2339: Property 'set' does not exist on type 'ReadonlyMap<string, number>'.
+```
+
+## Object.freeze
+
+[`Object.freeze`](../../../javascript/beginner/copies-and-references/) is the run-time lock. Its type returns `Readonly<T>`, so it is shallow in both worlds.
+
+```ts title="ro_freeze.ts"
+const config = Object.freeze({
+  mode: "dark",
+  limits: { max: 10 },
+});
+
+config.limits.max = 20;
+console.log(config.limits.max);
+
+try {
+  // @ts-expect-error: the type is readonly, and so is the object
+  config.mode = "light";
+} catch (error) {
+  console.log((error as Error).name);
+}
+```
+
+The nested write succeeds. The top-level write throws, because module code runs in strict mode. The `@ts-expect-error` comment lets us run the line the compiler rejects.
+
+```bash frame="terminal"
+node ro_freeze.ts
+```
+
+```text
+20
+TypeError
+```
+
+## as const goes deep
+
+[`as const`](../../beginner/literal-types/) is different: every nested array becomes a read-only tuple and every value keeps its literal type. That makes it the shortest way to declare fixed data.
+
+```ts title="ro_const.ts"
+const palette = {
+  primary: ["#336699", 1],
+  accent: ["#ff8800", 0.5],
+} as const;
+
+type Name = keyof typeof palette;
+
+const names: Name[] = ["primary", "accent"];
+for (const name of names) {
+  const [hex, alpha] = palette[name];
+  console.log(name, hex, alpha);
+}
+```
+
+`palette[name]` is a tuple, so it destructures into a string and a number.
+
+```bash frame="terminal"
+node ro_const.ts
+```
+
+```text
+primary #336699 1
+accent #ff8800 0.5
+```
+
+It only applies where you write the literal. It cannot be added to a value that already has a wider type, and it freezes nothing at run time.
+
+## Common pitfalls
+
+- **Treating `readonly` as security.** It is erased. Use `Object.freeze` or private state when a value must not change.
+- **`sort` and `reverse`.** They mutate, so a `readonly` array has neither. Use [`toSorted` and `toReversed`](../../../javascript/beginner/copying-arrays/).
+- **Mutable parameters by habit.** A function that takes `number[]` cannot be given a `readonly number[]`, even if it only reads.
+
+<Exercise title="A pure reducer">
+
+Define a `State` with `total` and a `log` of strings, both read-only, and an action `{ type: "add", amount }`. Write `reduce` so it returns a new state. Apply amounts 2 and 5, then print the old and new totals and the log. Expected output: `0 7`, then `[ 'add 2', 'add 5' ]`.
+
+<Solution>
+
+```ts title="ex_reducer.ts"
+type State = { readonly total: number; readonly log: readonly string[] };
+type Action = { readonly type: "add"; readonly amount: number };
+
+function reduce(state: State, action: Action): State {
+  return {
+    total: state.total + action.amount,
+    log: [...state.log, `${action.type} ${action.amount}`],
+  };
+}
+
+const start: State = { total: 0, log: [] };
+const end = reduce(reduce(start, { type: "add", amount: 2 }), {
+  type: "add",
+  amount: 5,
+});
+
+console.log(start.total, end.total);
+console.log(end.log);
+```
+
+```text
+0 7
+[ 'add 2', 'add 5' ]
+```
+
+Try replacing the spread with `state.log.push(...)`: it no longer compiles.
+
+</Solution>
+
+</Exercise>
+
+<Exercise title="Sort without touching">
+
+Write `sorted` that accepts a `readonly number[]` and returns a new ascending array. Call it on an `as const` list `[31, 4, 12]` and print both. Expected output: `[ 4, 12, 31 ]`, then `[ 31, 4, 12 ]`.
+
+<Solution>
+
+```ts title="ex_sorted.ts"
+function sorted(values: readonly number[]): number[] {
+  return values.toSorted((a, b) => a - b);
+}
+
+const times = [31, 4, 12] as const;
+console.log(sorted(times));
+console.log(times);
+```
+
+```text
+[ 4, 12, 31 ]
+[ 31, 4, 12 ]
+```
+
+The `as const` tuple is accepted because the parameter is `readonly`. The types for `toSorted` need `lib` `es2023` or later <Since v="5.2" />.
+
+</Solution>
+
+</Exercise>
+
+<Exercise title="Freeze all the way down">
+
+Write `deepFreeze` that freezes every nested object. Freeze `{ net: { port: 80 } }`, try to set the port to 81 inside `try`, and print the error name and the port. Expected output: `TypeError`, then `80`.
+
+<Solution>
+
+```ts title="ex_freeze_deep.ts"
+function deepFreeze<T extends object>(value: T): T {
+  for (const child of Object.values(value)) {
+    if (typeof child === "object" && child !== null) {
+      deepFreeze(child);
+    }
+  }
+  return Object.freeze(value);
+}
+
+const settings = deepFreeze({ net: { port: 80 } });
+
+try {
+  settings.net.port = 81;
+} catch (error) {
+  console.log((error as Error).name);
+}
+console.log(settings.net.port);
+```
+
+```text
+TypeError
+80
+```
+
+The compiler allows the write, because `deepFreeze` returns `T` unchanged. A [`DeepReadonly` type](../utility-type-recipes/) closes that gap.
+
+</Solution>
+
+</Exercise>
+
+## Recap
+
+- `readonly` blocks writes through one type, one level deep, at compile time only.
+- Use `readonly T[]`, `ReadonlyMap` and `ReadonlySet` for contents.
+- `Object.freeze` locks one level at run time.
+- `as const` makes a literal deeply read-only and precise.
+
+Next: checking a value against a type without losing that precision.
