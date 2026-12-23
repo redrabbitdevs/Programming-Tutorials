@@ -1,0 +1,326 @@
+---
+language: typescript
+level: advanced
+module: Type-level programming
+order: 4
+title: Branded and nominal types
+description: Stop values with the same shape, such as two kinds of ID or two units of money, from being mixed up, using brands and smart constructors.
+minVersion: "5.0"
+objectives:
+  - Explain why structural typing lets two aliases of `string` mix
+  - Brand a type with a `unique symbol` key and create values with a smart constructor
+  - Keep a brand through arithmetic on branded numbers
+  - Use a class with a private field as a nominal alternative
+estimatedMinutes: 35
+fundamentals: []
+---
+
+TypeScript compares types by shape ([structural typing](../../beginner/implements-and-structural/)). Usually that is what you want. It is not what you want for values that share a shape but mean different things: a user ID and an order ID are both strings, cents and dollars are both numbers.
+
+## The problem
+
+A type alias is only a second name. It does not make a new type:
+
+```ts title="br_mixup.ts"
+type UserId = string;
+type OrderId = string;
+
+function cancelOrder(id: OrderId): string {
+  return `cancelled order ${id}`;
+}
+
+const buyer: UserId = "u_17";
+console.log(cancelOrder(buyer));
+```
+
+This compiles, and cancels an order using a user's ID.
+
+```bash frame="terminal"
+node br_mixup.ts
+```
+
+```text
+cancelled order u_17
+```
+
+## A brand
+
+A **brand** is an extra property that exists only in the type. Intersect `string` with an object that has a property no real string has, and plain strings no longer fit. Different brand values make different types:
+
+```ts title="br_ids.ts"
+declare const brand: unique symbol;
+type Brand<T, Name extends string> = T & { readonly [brand]: Name };
+
+export type UserId = Brand<string, "UserId">;
+export type OrderId = Brand<string, "OrderId">;
+
+export function userId(raw: string): UserId {
+  if (!raw.startsWith("u_")) throw new Error(`not a user id: ${raw}`);
+  return raw as UserId;
+}
+
+export function orderId(raw: string): OrderId {
+  if (!raw.startsWith("o_")) throw new Error(`not an order id: ${raw}`);
+  return raw as OrderId;
+}
+```
+
+Three details make this work:
+
+- `declare const brand: unique symbol` declares a constant whose type is a symbol unlike any other. `declare` means "this exists, trust me", and Node erases the line, so nothing is created at run time. Because no code can name this symbol outside the module, no one can write the property by accident.
+- `Brand<T, Name>` is generic, so each brand is one line.
+- `userId` and `orderId` are **smart constructors**: the only place a plain string becomes a branded one. They check the value first, then assert with `as`. The rest of the code never needs `as`.
+
+A branded value is still a string, so every string method works on it:
+
+```ts title="br_use.ts"
+import { orderId, userId, type OrderId } from "./br_ids.ts";
+
+function cancelOrder(id: OrderId): string {
+  return `cancelled order ${id}`;
+}
+
+console.log(cancelOrder(orderId("o_42")));
+console.log(userId("u_17").toUpperCase());
+
+try {
+  orderId("u_17");
+} catch (error) {
+  console.log(String(error));
+}
+```
+
+The check in the constructor runs; the brand itself costs nothing.
+
+```bash frame="terminal"
+node br_use.ts
+```
+
+```text
+cancelled order o_42
+U_17
+Error: not an order id: u_17
+```
+
+Now the mix-up, and an unchecked plain string, are compile errors:
+
+```ts title="br_use_bad.ts"
+import { orderId, userId, type OrderId } from "./br_ids.ts";
+
+function cancelOrder(id: OrderId): string {
+  return `cancelled order ${id}`;
+}
+
+cancelOrder(userId("u_17"));
+cancelOrder("o_42");
+console.log(orderId("o_1"));
+```
+
+The file imports another `.ts` file, so this command adds the two options that [modules](../../beginner/modules-in-typescript/) need when no `tsconfig.json` is read.
+
+```bash frame="terminal"
+npx tsc --noEmit --ignoreConfig --pretty false --module nodenext \
+  --allowImportingTsExtensions br_use_bad.ts
+```
+
+```text
+br_use_bad.ts(7,13): error TS2345: Argument of type 'UserId' is not assignable to parameter of type 'OrderId'.
+  Type 'UserId' is not assignable to type '{ readonly [brand]: "OrderId"; }'.
+    Types of property '[brand]' are incompatible.
+      Type '"UserId"' is not assignable to type '"OrderId"'.
+br_use_bad.ts(8,13): error TS2345: Argument of type 'string' is not assignable to parameter of type 'OrderId'.
+  Type 'string' is not assignable to type '{ readonly [brand]: "OrderId"; }'.
+```
+
+## Branded numbers
+
+Money is the classic case: whole cents and decimal dollars are both `number`. A brand survives assignment, but not arithmetic, because `a + b` has type `number`. Wrap each operation once and re-brand the result there:
+
+```ts title="br_money.ts"
+declare const brand: unique symbol;
+type Cents = number & { readonly [brand]: "Cents" };
+
+function cents(amount: number): Cents {
+  if (!Number.isInteger(amount)) throw new Error(`not whole cents: ${amount}`);
+  return amount as Cents;
+}
+
+function add(a: Cents, b: Cents): Cents {
+  return (a + b) as Cents;
+}
+
+function format(amount: Cents): string {
+  return `$${(amount / 100).toFixed(2)}`;
+}
+
+const total = add(cents(1999), cents(250));
+console.log(format(total));
+```
+
+`format(1999)` would now be an error: a bare number has not been checked.
+
+```bash frame="terminal"
+node br_money.ts
+```
+
+```text
+$22.49
+```
+
+## A nominal class
+
+Classes are structural too, except for one thing: a `#private` field belongs to the class that declares it. Two classes with private fields are never compatible, even with identical members:
+
+```ts title="br_class.ts"
+class Meters {
+  #brand = true;
+  readonly value: number;
+  constructor(value: number) {
+    this.value = value;
+  }
+}
+
+class Feet {
+  #brand = true;
+  readonly value: number;
+  constructor(value: number) {
+    this.value = value;
+  }
+}
+
+const height: Meters = new Feet(6);
+console.log(height.value);
+```
+
+The error names the private field.
+
+```bash frame="terminal"
+npx tsc --noEmit --ignoreConfig --pretty false br_class.ts
+```
+
+```text
+br_class.ts(17,7): error TS2322: Type 'Feet' is not assignable to type 'Meters'.
+  Property '#brand' in type 'Feet' refers to a different member that cannot be accessed from within type 'Meters'.
+```
+
+A class gives a real runtime object, with `instanceof`, at the cost of an allocation per value. A brand is free but disappears at run time. Brands suit IDs and amounts that travel through JSON; classes suit values with behaviour.
+
+## Common pitfalls
+
+- **Casting everywhere.** If `as UserId` appears outside the smart constructor, the brand proves nothing. Keep the cast in one function.
+- **Expecting brands at run time.** `typeof id` is `"string"`, and data from `JSON.parse` has no brand. Run it through the constructor at the [boundary](../../intermediate/unknown-at-boundaries/).
+- **Branding with a plain string key.** `{ __brand: "UserId" }` works, but any object literal can fake it and editors suggest `__brand` in completions. A `unique symbol` key cannot be written by accident.
+- **Branding everything.** A brand pays off where mix-ups are likely and costly: IDs, units, validated input.
+
+## Exercises
+
+<Exercise title="A checked email">
+
+Brand an `Email` type. Write `email(raw)`, which trims and lower-cases the input, rejects text without exactly one `@`, and returns an `Email`. Write `sendWelcome(to: Email)` and call it with `"  Ada@Example.com "`. Add a `// @ts-expect-error` line that passes a plain string. Expected output: `welcome mail to ada@example.com`.
+
+<Solution>
+
+```ts title="ex_br_email.ts"
+declare const brand: unique symbol;
+type Email = string & { readonly [brand]: "Email" };
+
+function email(raw: string): Email {
+  const trimmed = raw.trim().toLowerCase();
+  if (!/^[^@\s]+@[^@\s]+$/.test(trimmed)) {
+    throw new Error(`invalid email: ${raw}`);
+  }
+  return trimmed as Email;
+}
+
+function sendWelcome(to: Email): string {
+  return `welcome mail to ${to}`;
+}
+
+console.log(sendWelcome(email("  Ada@Example.com ")));
+// @ts-expect-error a plain string has not been checked
+sendWelcome("ada@example.com");
+```
+
+```text
+welcome mail to ada@example.com
+```
+
+</Solution>
+
+</Exercise>
+
+<Exercise title="Percent off">
+
+Brand `Cents` and `Percent` (0 to 100). Write `discount(price: Cents, off: Percent): Cents` that rounds to whole cents, and apply 15% to 2000 cents. Show with `// @ts-expect-error` that swapping the arguments no longer compiles. Expected output: `1700`.
+
+<Solution>
+
+```ts title="ex_br_discount.ts"
+declare const brand: unique symbol;
+type Cents = number & { readonly [brand]: "Cents" };
+type Percent = number & { readonly [brand]: "Percent" };
+
+function percent(value: number): Percent {
+  if (value < 0 || value > 100) throw new Error(`out of range: ${value}`);
+  return value as Percent;
+}
+
+function discount(price: Cents, off: Percent): Cents {
+  return Math.round(price * (1 - off / 100)) as Cents;
+}
+
+const price = 2000 as Cents;
+console.log(discount(price, percent(15)));
+// @ts-expect-error the arguments are in the wrong order
+discount(percent(15), price);
+```
+
+```text
+1700
+```
+
+`2000 as Cents` is acceptable for a literal you can see is whole; values from outside go through a constructor.
+
+</Solution>
+
+</Exercise>
+
+<Exercise title="Look up by user ID">
+
+Using `br_ids.ts`, build a `Map<UserId, string>` of names with one entry, `u_1` to `Ada`. Write `nameOf(id: UserId)` that returns the name or `"unknown"`. Look up `u_1` and `u_2`, and show with `// @ts-expect-error` that an `OrderId` is refused. Expected output: `Ada unknown`.
+
+<Solution>
+
+```ts title="ex_br_lookup.ts"
+import { orderId, userId, type UserId } from "./br_ids.ts";
+
+const names = new Map<UserId, string>([[userId("u_1"), "Ada"]]);
+
+function nameOf(id: UserId): string {
+  return names.get(id) ?? "unknown";
+}
+
+console.log(nameOf(userId("u_1")), nameOf(userId("u_2")));
+// @ts-expect-error an OrderId is not a UserId
+nameOf(orderId("o_1"));
+```
+
+```text
+Ada unknown
+```
+
+At run time the map keys are plain strings, so lookups behave exactly as before.
+
+</Solution>
+
+</Exercise>
+
+## Summary
+
+- Aliases of the same type are interchangeable; a brand property that exists only in the type makes them distinct.
+- Use a `declare const brand: unique symbol` key and a generic `Brand<T, Name>`.
+- Create branded values only in smart constructors that check, then cast.
+- Arithmetic drops a brand; re-brand inside small helper functions.
+- A class with a `#private` field is nominal and exists at run time.
+
+Next: parsing strings at the type level.

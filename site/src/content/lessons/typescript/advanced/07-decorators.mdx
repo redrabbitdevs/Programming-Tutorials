@@ -1,0 +1,382 @@
+---
+language: typescript
+level: advanced
+module: Classes, decorators and resources
+order: 7
+title: Decorators (standard)
+description: Write typed method, class and accessor decorators with the context types TypeScript provides, and compile them, since Node cannot run decorator syntax.
+minVersion: "5.0"
+objectives:
+  - Explain why decorator code must be compiled, and which target to compile it to
+  - Type a method decorator with `ClassMethodDecoratorContext`
+  - Write decorator factories and use `addInitializer`
+  - Decorate an `accessor` field and change its getter and setter
+estimatedMinutes: 45
+fundamentals: []
+---
+
+A **decorator** is a function placed before a class or class member with `@`, which runs when the class is defined and can replace or wrap what it decorates. [Decorators: status and alternatives](../../../javascript/advanced/decorators-status/) covers the proposal, its stage and its calling convention in JavaScript. This lesson covers the TypeScript side: how to type decorators, and how to run them.
+
+## Every example on this page is compiled
+
+Decorators are not yet part of JavaScript, and Node does not parse them, also not in `.ts` files. The [`erasableSyntaxOnly`](../../beginner/erasable-syntax/) check does not flag them, but Node does:
+
+```bash frame="terminal"
+node de_logged.ts
+```
+
+```text
+file:///.../de_logged.ts:15
+  @logged
+  ^
+
+SyntaxError: Invalid or unexpected token
+```
+
+(The path and stack trace are shortened.) So these examples are compiled with `tsc`, and Node runs the output. Each folder of examples has this `tsconfig.json`:
+
+```json title="tsconfig.json"
+{
+  "compilerOptions": {
+    "target": "es2025",
+    "module": "nodenext",
+    "rewriteRelativeImportExtensions": true,
+    "strict": true,
+    "types": ["node"],
+    "outDir": "dist"
+  }
+}
+```
+
+and a `package.json` containing `{ "type": "module" }`. The `target` matters. With `es2025`, the default in TypeScript 7.0, `tsc` rewrites decorators into plain function calls. With `target: "esnext"`, it leaves the `@` syntax in the output, which fails in Node exactly as above.
+
+The decorator code in this lesson works from TypeScript 5.0. The configuration is the course's 7.0 one: before 6.0 there is no `es2025` target (use `es2022`, which gives the same output here), and `rewriteRelativeImportExtensions` needs 5.7.
+
+## A typed method decorator
+
+A method decorator receives the method and a **context** object, and may return a replacement. TypeScript gives the context a type for each kind of member: `ClassMethodDecoratorContext`, `ClassFieldDecoratorContext`, `ClassAccessorDecoratorContext`, `ClassGetterDecoratorContext`, `ClassSetterDecoratorContext` and `ClassDecoratorContext`.
+
+```ts title="de_logged.ts"
+function logged<This, Args extends unknown[], Return>(
+  method: (this: This, ...args: Args) => Return,
+  context: ClassMethodDecoratorContext<This>,
+) {
+  const name = String(context.name);
+  return function (this: This, ...args: Args): Return {
+    console.log(`${name}(${args.join(", ")})`);
+    return method.call(this, ...args);
+  };
+}
+```
+
+The three type parameters capture the method's `this` type, its parameter list as a tuple, and its return type. The replacement function uses the same three, so the decorated method keeps its exact signature. `context.name` is a `string | symbol`, hence `String(...)`.
+
+```ts title="de_logged.ts (continued)"
+class Cart {
+  total = 0;
+
+  @logged
+  add(price: number): number {
+    this.total += price;
+    return this.total;
+  }
+}
+
+const cart = new Cart();
+cart.add(5);
+console.log(cart.add(7));
+```
+
+Compile the folder, then run the emitted file:
+
+```bash frame="terminal"
+npx tsc
+node dist/de_logged.js
+```
+
+```text
+add(5)
+add(7)
+12
+```
+
+If the replacement had a different signature, for example returning `string`, `tsc` would reject the decorator at the `@logged` line.
+
+## Decorator factories
+
+To pass options, write a function that returns the decorator. This class decorator registers a command under a name:
+
+```ts title="de_register.ts"
+type Command = { run(): string };
+
+const commands = new Map<string, new () => Command>();
+
+function command(name: string) {
+  return function (
+    value: new () => Command,
+    context: ClassDecoratorContext,
+  ): void {
+    console.log(`registering ${String(context.name)} as ${name}`);
+    commands.set(name, value);
+  };
+}
+```
+
+The `value` parameter is typed as a [construct signature](../../intermediate/generic-types-and-classes/), so only a class whose instances have `run(): string` can be decorated.
+
+```ts title="de_register.ts (continued)"
+@command("hello")
+class Hello {
+  run(): string {
+    return "hello, world";
+  }
+}
+
+const Found = commands.get("hello");
+console.log(Found ? new Found().run() : "no command", Hello.name);
+```
+
+The decorator runs once, when the class is defined, before any instance exists.
+
+```bash frame="terminal"
+node dist/de_register.js
+```
+
+```text
+registering Hello as hello
+hello, world Hello
+```
+
+## Running code per instance: addInitializer
+
+A method taken out of its object loses `this` ([this in depth](../../../javascript/intermediate/this-in-depth/)). A `@bound` decorator fixes that by binding the method in every new instance. `context.addInitializer` registers a function that runs in the constructor, with `this` set to the new instance:
+
+```ts title="de_bound.ts"
+function bound<This, Args extends unknown[], Return>(
+  method: (this: This, ...args: Args) => Return,
+  context: ClassMethodDecoratorContext<This>,
+): void {
+  context.addInitializer(function (this: This) {
+    const self = this as Record<string | symbol, unknown>;
+    self[context.name] = method.bind(this);
+  });
+}
+```
+
+The compiler does not know that `This` has a property named `context.name`, so the code views the instance as a plain record for the one assignment.
+
+```ts title="de_bound.ts (continued)"
+class Greeter {
+  name: string;
+  constructor(name: string) {
+    this.name = name;
+  }
+
+  @bound
+  greet(): string {
+    return `hi, I am ${this.name}`;
+  }
+}
+
+const { greet } = new Greeter("Ada");
+console.log(greet());
+```
+
+Without `@bound`, the call would fail with `this` undefined.
+
+```bash frame="terminal"
+node dist/de_bound.js
+```
+
+```text
+hi, I am Ada
+```
+
+## Accessors
+
+`accessor volume = 150` declares an **auto-accessor**: a getter and setter backed by a hidden private field. Its decorator receives the original `get` and `set` and may return new ones, plus an `init` function for the initial value. Here a factory keeps a number in range:
+
+```ts title="de_clamp.ts"
+function clamp(min: number, max: number) {
+  return function <This>(
+    target: ClassAccessorDecoratorTarget<This, number>,
+    _context: ClassAccessorDecoratorContext<This, number>,
+  ): ClassAccessorDecoratorResult<This, number> {
+    return {
+      set(value) {
+        target.set.call(this, Math.min(max, Math.max(min, value)));
+      },
+      init: (value) => Math.min(max, Math.max(min, value)),
+    };
+  };
+}
+```
+
+The second type argument, `number`, ties the decorator to number accessors; putting `@clamp` on a `string` accessor is a compile error.
+
+```ts title="de_clamp.ts (continued)"
+class Speaker {
+  @clamp(0, 100) accessor volume = 150;
+}
+
+const speaker = new Speaker();
+console.log(speaker.volume);
+speaker.volume = -20;
+console.log(speaker.volume);
+```
+
+Both the initial value and later writes are clamped.
+
+```bash frame="terminal"
+node dist/de_clamp.js
+```
+
+```text
+100
+0
+```
+
+## Common pitfalls
+
+- **Expecting Node to run it.** Decorators need a compile step, or a tool that compiles, whatever `erasableSyntaxOnly` says.
+- **Compiling to `esnext`.** The output keeps `@`. Use a concrete year such as `es2025`.
+- **Putting a decorator on the wrong kind of member.** A method decorator on a field fails with TS1240, because the first argument of a field decorator is `undefined`.
+- **Mixing with `experimentalDecorators`.** That flag switches to the [legacy decorators](../legacy-decorators/), which have different signatures.
+
+## Exercises
+
+All three solutions go in the decorators folder and run as `node dist/<name>.js` after `npx tsc`.
+
+<Exercise title="Count calls">
+
+Write a method decorator `@counted` that counts calls per method name in a shared `Map<string, number>`. Decorate `find(term: string)` on a `Search` class, call it twice and print the map. Expected output: `Map(1) { 'find' => 2 }`.
+
+<Solution>
+
+```ts title="ex_de_count.ts"
+const calls = new Map<string, number>();
+
+function counted<This, Args extends unknown[], Return>(
+  method: (this: This, ...args: Args) => Return,
+  context: ClassMethodDecoratorContext<This>,
+) {
+  const name = String(context.name);
+  return function (this: This, ...args: Args): Return {
+    calls.set(name, (calls.get(name) ?? 0) + 1);
+    return method.call(this, ...args);
+  };
+}
+```
+
+The class and the calls:
+
+```ts title="ex_de_count.ts (continued)"
+class Search {
+  @counted
+  find(term: string): string {
+    return `results for ${term}`;
+  }
+}
+
+const search = new Search();
+search.find("ts");
+search.find("node");
+console.log(calls);
+```
+
+```text
+Map(1) { 'find' => 2 }
+```
+
+</Solution>
+
+</Exercise>
+
+<Exercise title="Deprecated, once">
+
+Write a factory `@deprecated(message)` that prints `<name> is deprecated: <message>` the first time the method is called, and never again. Use it on `getUser(id)` and call it twice. Expected output: the warning, then `user 1` and `user 2`.
+
+<Solution>
+
+```ts title="ex_de_deprecated.ts"
+function deprecated(message: string) {
+  return function <This, Args extends unknown[], Return>(
+    method: (this: This, ...args: Args) => Return,
+    context: ClassMethodDecoratorContext<This>,
+  ) {
+    let warned = false;
+    return function (this: This, ...args: Args): Return {
+      if (!warned) {
+        console.log(`${String(context.name)} is deprecated: ${message}`);
+        warned = true;
+      }
+      return method.call(this, ...args);
+    };
+  };
+}
+```
+
+`warned` lives in the decorator's closure, so it is shared by every instance.
+
+```ts title="ex_de_deprecated.ts (continued)"
+class Api {
+  @deprecated("use fetchUser instead")
+  getUser(id: number): string {
+    return `user ${id}`;
+  }
+}
+
+const api = new Api();
+console.log(api.getUser(1));
+console.log(api.getUser(2));
+```
+
+```text
+getUser is deprecated: use fetchUser instead
+user 1
+user 2
+```
+
+</Solution>
+
+</Exercise>
+
+<Exercise title="Upper-case fields">
+
+Write a field decorator `@upper` for `string` fields that upper-cases the initial value. Hint: a field decorator receives `undefined` and returns a function that maps the initial value. Use it on two fields of a `Ticket`. Expected output: `AB-12 C4`.
+
+<Solution>
+
+```ts title="ex_de_upper.ts"
+function upper<This>(
+  _value: undefined,
+  _context: ClassFieldDecoratorContext<This, string>,
+) {
+  return (initial: string): string => initial.toUpperCase();
+}
+
+class Ticket {
+  @upper code = "ab-12";
+  @upper gate = "c4";
+}
+
+const ticket = new Ticket();
+console.log(ticket.code, ticket.gate);
+```
+
+```text
+AB-12 C4
+```
+
+</Solution>
+
+</Exercise>
+
+## Summary
+
+- Node cannot run decorators. Compile with `tsc` to a concrete target such as `es2025`, then run the output.
+- Each member kind has a context type; type parameters for `this`, arguments and return keep signatures exact.
+- A factory is a function that returns a decorator; `addInitializer` runs code for each new instance.
+- Accessor decorators replace `get`, `set` and `init` of an `accessor` field.
+
+Next: decorator metadata, which lets decorators record facts that other code reads later.

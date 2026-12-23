@@ -1,0 +1,277 @@
+---
+language: typescript
+level: advanced
+module: Type-level programming
+order: 5
+title: Type-level string parsing
+description: Compute types from string literals, such as the parameters of a route, by combining template literal types, infer and recursion.
+minVersion: "5.0"
+objectives:
+  - Extract named parts of a string literal type with `infer`
+  - Recurse over a string to collect every match
+  - Turn digits into number literal types with `infer N extends number`
+  - Connect a parsed type to a runtime function with generics
+estimatedMinutes: 40
+fundamentals: []
+---
+
+Web frameworks let you write `get("/users/:id", handler)` and then offer `params.id`, typed, inside the handler. No code generation happens: the route's type is computed from the string. This lesson builds that, using the pieces you already have: [template literal types](../../intermediate/template-literal-types/), [`infer`](../../intermediate/infer-keyword/) and [recursion](../recursive-types/).
+
+## One step: match a pattern
+
+A template literal pattern with `infer` in its holes matches a string type and names the parts. Each `infer` before a literal piece of text takes the shortest text that lets the rest match. `${string}` matches any text without naming it.
+
+The parameters of a route are the words after each `:`. Match one parameter followed by `/`, keep the name, and parse the rest the same way:
+
+```ts title="sp_params.ts"
+type Params<Path extends string> =
+  Path extends `${string}:${infer Name}/${infer Rest}`
+    ? Name | Params<Rest>
+    : Path extends `${string}:${infer Name}`
+      ? Name
+      : never;
+
+type PostParams = Params<"/users/:id/posts/:postId">;
+type NoParams = Params<"/about">;
+
+const names: PostParams[] = ["id", "postId"];
+const none: NoParams[] = [];
+console.log(names, none);
+```
+
+Follow it on `"/users/:id/posts/:postId"`. The first branch matches with `Name = "id"` and `Rest = "posts/:postId"`. On `Rest`, the first pattern fails (there is no `/` after the parameter), so the second matches with `Name = "postId"`. The results are joined into `"id" | "postId"`. A path with no `:` reaches `never`, the empty union.
+
+```bash frame="terminal"
+node sp_params.ts
+```
+
+```text
+[ 'id', 'postId' ] []
+```
+
+## From a type to an API
+
+The parsed type becomes useful when a generic function infers `P` from its argument. Here `buildPath` needs one string per parameter:
+
+```ts title="sp_route.ts"
+export type Params<Path extends string> =
+  Path extends `${string}:${infer Name}/${infer Rest}`
+    ? Name | Params<Rest>
+    : Path extends `${string}:${infer Name}`
+      ? Name
+      : never;
+
+export function buildPath<P extends string>(
+  path: P,
+  params: Record<Params<P>, string>,
+): string {
+  const values: Record<string, string> = params;
+  return path.replace(/:(\w+)/g, (_match, name: string) => values[name] ?? "");
+}
+```
+
+`P` is inferred as the literal type of the path, so `Record<Params<P>, string>` demands exactly those keys. Inside the function, `P` is unknown, so the body widens `params` to a plain record before it looks names up. With no parameters, `Record<never, string>` is `{}`.
+
+```ts title="sp_build.ts"
+import { buildPath } from "./sp_route.ts";
+
+const url = buildPath("/users/:id/posts/:postId", { id: "7", postId: "42" });
+console.log(url);
+console.log(buildPath("/about", {}));
+```
+
+The regular expression does at run time what the type did at compile time.
+
+```bash frame="terminal"
+node sp_build.ts
+```
+
+```text
+/users/7/posts/42
+/about
+```
+
+Forget a parameter and the call fails to compile:
+
+```ts title="sp_build_bad.ts"
+import { buildPath } from "./sp_route.ts";
+
+console.log(buildPath("/users/:id/posts/:postId", { id: "7" }));
+```
+
+The message names the missing key.
+
+```bash frame="terminal"
+npx tsc --noEmit --ignoreConfig --pretty false --module nodenext \
+  --allowImportingTsExtensions sp_build_bad.ts
+```
+
+```text
+sp_build_bad.ts(3,51): error TS2741: Property 'postId' is missing in type '{ id: string; }' but required in type 'Record<"id" | "postId", string>'.
+```
+
+This only works for paths the compiler can see. For a path held in a plain `string` variable, `Params<string>` is `never`, so `params` becomes `{}` and any object is accepted.
+
+## Recursing character by character
+
+Some parsers consume one piece at a time. To trim spaces, remove one from the start until none is left, then do the same at the end:
+
+```ts title="sp_trim.ts"
+type TrimStart<S extends string> =
+  S extends ` ${infer Rest}` ? TrimStart<Rest> : S;
+type TrimEnd<S extends string> =
+  S extends `${infer Rest} ` ? TrimEnd<Rest> : S;
+type Trim<S extends string> = TrimEnd<TrimStart<S>>;
+
+const word: Trim<"   ready  "> = "ready";
+console.log(JSON.stringify(word));
+```
+
+Both recursive calls are in tail position, so long inputs stay within the limit described in [recursive types](../recursive-types/).
+
+```bash frame="terminal"
+node sp_trim.ts
+```
+
+```text
+"ready"
+```
+
+## Parsing numbers
+
+Text matched by `infer` is a string type. Add `extends number` and the compiler converts digits to a number literal type, or fails the match if the text is not a number:
+
+```ts title="sp_number.ts"
+type Size<S extends string> =
+  S extends `${infer W extends number}x${infer H extends number}`
+    ? [width: W, height: H]
+    : never;
+
+const hd: Size<"1920x1080"> = [1920, 1080];
+const bad: Size<"widex1080"> = [0, 1080];
+
+console.log(hd, bad);
+```
+
+`Size<"1920x1080">` is `[width: 1920, height: 1080]`. `"wide"` is not a number, so the second type is `never` and nothing can be assigned to it.
+
+```bash frame="terminal"
+npx tsc --noEmit --ignoreConfig --pretty false sp_number.ts
+```
+
+```text
+sp_number.ts(7,7): error TS2322: Type 'number[]' is not assignable to type 'never'.
+```
+
+## Where to stop
+
+Type-level parsers are code, and they have costs: each one makes checking slower, and when one fails, the error shows the computed type rather than a reason. Keep them small, test them like other code ([testing types](../testing-types/)), and prefer a runtime parser plus a [validator](../../intermediate/unknown-at-boundaries/) when the input comes from outside the program. Route parameters are a good fit because the strings are written in source code by the same people who read the errors.
+
+## Common pitfalls
+
+- **Expecting the type to check runtime strings.** Only literal types are parsed. A `string` from a request has no shape.
+- **Greedy versus shortest matching.** An `infer` followed by literal text takes the shortest match; the last `infer` takes the rest. Put the literal you split on right after the part you want.
+- **Leaving out the base case.** A pattern that never fails recurses until TS2589.
+
+## Exercises
+
+<Exercise title="Query string keys">
+
+Write `QueryKeys<Q>` that collects the keys of a query string such as `"page=2&sort=name&dir=asc"` into a union. Use it to type a list of keys and read each one from a `URLSearchParams` built from the same text. Expected output: `[ '2', 'name', 'asc' ]`.
+
+<Solution>
+
+```ts title="ex_sp_query.ts"
+type QueryKeys<Q extends string> =
+  Q extends `${infer Key}=${string}&${infer Rest}`
+    ? Key | QueryKeys<Rest>
+    : Q extends `${infer Key}=${string}`
+      ? Key
+      : never;
+
+type Keys = QueryKeys<"page=2&sort=name&dir=asc">;
+
+const keys: Keys[] = ["page", "sort", "dir"];
+const params = new URLSearchParams("page=2&sort=name&dir=asc");
+console.log(keys.map((key) => params.get(key)));
+```
+
+```text
+[ '2', 'name', 'asc' ]
+```
+
+</Solution>
+
+</Exercise>
+
+<Exercise title="snake_case to camelCase">
+
+Write `CamelCase<S>` that turns `"user_id_number"` into `"userIdNumber"`, and a function `camelCase(text)` that does the same at run time and returns `CamelCase<S>`. Assign its result to a variable annotated with the literal type `"userIdNumber"`. Expected output: `userIdNumber`.
+
+<Solution>
+
+```ts title="ex_sp_camel.ts"
+type CamelCase<S extends string> =
+  S extends `${infer Head}_${infer Tail}`
+    ? `${Head}${CamelCase<Capitalize<Tail>>}`
+    : S;
+
+function camelCase<S extends string>(text: S): CamelCase<S> {
+  const result = text.replace(/_(\w)/g, (_m, c: string) => c.toUpperCase());
+  return result as CamelCase<S>;
+}
+
+const key: "userIdNumber" = camelCase("user_id_number");
+console.log(key);
+```
+
+```text
+userIdNumber
+```
+
+The `as` claims the runtime code matches the type, so test both against the same inputs.
+
+</Solution>
+
+</Exercise>
+
+<Exercise title="Parse a version">
+
+Write `Version<S>` that turns `"26.11.1"` into the labelled tuple `[major: 26, minor: 11, patch: 1]`, and is `never` for text without three parts. Show the second case with `// @ts-expect-error`. Expected output: `[ 26, 11, 1 ] [ 26, 11, 0 ]`.
+
+<Solution>
+
+```ts title="ex_sp_version.ts"
+type Num<S> = S extends `${infer N extends number}` ? N : never;
+
+type Version<S extends string> =
+  S extends `${infer A}.${infer B}.${infer C}`
+    ? [major: Num<A>, minor: Num<B>, patch: Num<C>]
+    : never;
+
+const node: Version<"26.11.1"> = [26, 11, 1];
+// @ts-expect-error two parts are not a version
+const short: Version<"26.11"> = [26, 11, 0];
+
+console.log(node, short);
+```
+
+```text
+[ 26, 11, 1 ] [ 26, 11, 0 ]
+```
+
+The second line still prints, because types do not exist at run time; the compiler is what rejected it.
+
+</Solution>
+
+</Exercise>
+
+## Summary
+
+- `infer` inside a template literal pattern names parts of a string type; `${string}` skips text.
+- Recursion collects every match into a union; `never` ends it.
+- `infer N extends number` converts digits into a number literal type.
+- A generic parameter inferred from a literal argument connects the parsed type to a real function.
+- Parse only strings written in source code; validate everything else at run time.
+
+Next: testing types like these so they keep working.

@@ -1,0 +1,274 @@
+---
+language: typescript
+level: advanced
+module: Type-level programming
+order: 6
+title: Testing types
+description: Lock down what your helper types compute with Equal and Expect assertions and @ts-expect-error, and run the checks with tsc in every test run.
+minVersion: "5.0"
+objectives:
+  - Explain why "assignable both ways" is not the same as "equal"
+  - Write `Equal` and `Expect` helpers and use them in type test files
+  - Write negative tests with `@ts-expect-error`
+  - Run type tests from `npm test` and in CI
+estimatedMinutes: 35
+fundamentals: ["fundamentals/beginner/25-testing-mindset"]
+---
+
+The helpers in this module are code that runs inside the compiler. Like other code, they break when someone edits them, and a broken type often still compiles: it just computes something looser. [Testing TypeScript](../../intermediate/testing-typescript/) used `// @ts-expect-error` to check that bad calls fail. This lesson adds the other half: checking that a type is **exactly** what you expect.
+
+## Why assignability is not enough
+
+A first idea is to check that two types are assignable in both directions:
+
+```ts title="tt_naive.ts"
+import type { Equal } from "./tt_assert.ts";
+
+type Mutual<A, B> = [A] extends [B] ? ([B] extends [A] ? true : false) : false;
+
+const loose1: Mutual<any, string> = true;
+const loose2: Mutual<{ readonly id: 1 }, { id: 1 }> = true;
+
+const strict1: Equal<any, string> = false;
+const strict2: Equal<{ readonly id: 1 }, { id: 1 }> = false;
+
+console.log(loose1, loose2, strict1, strict2);
+```
+
+`any` is assignable to and from everything, and `readonly` does not affect assignability, so `Mutual` calls both pairs equal. A test built on it would pass when a helper wrongly returned `any`. The `Equal` imported here, defined next, says `false` for both.
+
+```bash frame="terminal"
+node tt_naive.ts
+```
+
+```text
+true true false false
+```
+
+## Equal and Expect
+
+The common definition, used by many type-testing libraries, compares two generic function types:
+
+```ts title="tt_assert.ts"
+export type Equal<A, B> =
+  (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2
+    ? true
+    : false;
+
+export type Expect<T extends true> = T;
+```
+
+Each side is a function whose result is a conditional type on an unknown `T`. The compiler cannot evaluate those conditionals, so to relate the two functions it compares them structurally, and it treats two unevaluated conditional types as related only when `A` and `B` are **identical**. That catches `any`, `readonly` and optional-property differences that assignability misses. The trick relies on compiler behaviour rather than a documented rule, which is why it is worth having in one file that all your tests share.
+
+`Expect<T extends true>` turns a `false` into a compile error, because `false` does not satisfy the constraint.
+
+## A type test file
+
+Type tests are ordinary `.ts` files that the compiler checks and nobody runs. Here are tests for `Params` from [type-level parsing](../type-level-parsing/):
+
+```ts title="tt_route_types.ts"
+import type { Equal, Expect } from "./tt_assert.ts";
+import { buildPath, type Params } from "./sp_route.ts";
+
+export type ParamsCases = [
+  Expect<Equal<Params<"/users/:id">, "id">>,
+  Expect<Equal<Params<"/a/:x/b/:y">, "x" | "y">>,
+  Expect<Equal<Params<"/about">, never>>,
+];
+
+export function rejectsMissingParams(): void {
+  // @ts-expect-error postId is missing
+  buildPath("/users/:id/posts/:postId", { id: "7" });
+}
+```
+
+Two kinds of test sit side by side:
+
+- **Positive tests** are entries of a tuple type. Exporting the tuple keeps an unused-variable lint quiet, and listing cases in one type keeps them together.
+- **Negative tests** use `@ts-expect-error`. They live inside a function that is never called, so the file is safe to import or run: nothing executes.
+
+Passing tests print nothing, so ask the shell to say so:
+
+```bash frame="terminal"
+npx tsc --noEmit --ignoreConfig --pretty false --module nodenext \
+  --allowImportingTsExtensions tt_route_types.ts && echo "type tests pass"
+```
+
+```text
+type tests pass
+```
+
+## A failing test
+
+Here is what a failure looks like. This case expects `Params` to keep only the first parameter, which is wrong:
+
+```ts title="tt_wrong_types.ts"
+import type { Equal, Expect } from "./tt_assert.ts";
+import type { Params } from "./sp_route.ts";
+
+export type ParamsCases = [
+  Expect<Equal<Params<"/a/:x/b/:y">, "x">>,
+];
+```
+
+The error points at the failing case. It does not say what `Params` produced; hover over it in the editor, or assign it to a variable of a wrong type, as in [distribution](../distributive-conditionals/), to see.
+
+```bash frame="terminal"
+npx tsc --noEmit --ignoreConfig --pretty false --module nodenext \
+  --allowImportingTsExtensions tt_wrong_types.ts
+```
+
+```text
+tt_wrong_types.ts(5,10): error TS2344: Type 'false' does not satisfy the constraint 'true'.
+```
+
+## Running type tests with the others
+
+In a project the type tests are part of the `tsconfig.json` program, so one `tsc --noEmit` checks all of them. Put it in front of the runtime tests in `package.json`, so `npm test` fails on either kind:
+
+```json title="package.json"
+{
+  "type": "module",
+  "scripts": {
+    "test": "tsc --noEmit && node --test"
+  }
+}
+```
+
+The same command is all a CI job needs. Pin the TypeScript version in `package.json`: a new compiler can change what a type computes, and you want that to show up as a failing test in a pull request that upgrades it, not as a surprise.
+
+Libraries package the same ideas with nicer messages, for example Vitest's `expectTypeOf` and the `tsd` tool. The two helpers above are enough for a project's own types.
+
+## Common pitfalls
+
+- **Testing with `extends` alone.** A helper that returns `any` passes every one-way check.
+- **Testing only the happy path.** Try each helper with a union, `never`, `boolean` and `any`.
+- **A test file outside the program.** If `include` in `tsconfig.json` does not cover the file, `tsc` never checks it and every test "passes". Break one on purpose once.
+- **Broad `@ts-expect-error` lines.** The directive is satisfied by any error, including a typo. Keep the line to the one call under test.
+
+## Exercises
+
+<Exercise title="Test Paths">
+
+Write type tests for `Paths<T>` from [recursive types](../recursive-types/): one for a flat object `{ a: 1 }`, one for an object with a nested `db` object and a `debug` flag, and a negative test showing that `"db.hots"` is not a path. Expected result: `tsc` reports no errors.
+
+<Solution>
+
+```ts title="ex_tt_paths.ts"
+import type { Equal, Expect } from "./tt_assert.ts";
+
+type Paths<T> = {
+  [K in keyof T & string]: T[K] extends object
+    ? K | `${K}.${Paths<T[K]>}`
+    : K;
+}[keyof T & string];
+
+type Config = { db: { host: string; port: number }; debug: boolean };
+
+export type PathsCases = [
+  Expect<Equal<Paths<{ a: 1 }>, "a">>,
+  Expect<Equal<Paths<Config>, "db" | "db.host" | "db.port" | "debug">>,
+];
+
+// @ts-expect-error a misspelt path is not a Path
+export const typo: Paths<Config> = "db.hots";
+```
+
+The negative test here is a declaration, not a call, so it needs no wrapping function.
+
+```bash frame="terminal"
+npx tsc --noEmit --ignoreConfig --pretty false --module nodenext \
+  --allowImportingTsExtensions ex_tt_paths.ts && echo "type tests pass"
+```
+
+```text
+type tests pass
+```
+
+</Solution>
+
+</Exercise>
+
+<Exercise title="Catch the Omit bug">
+
+A teammate wrote `type DropId<T> = Omit<T, "id">` for a union of events `Created` (`kind`, `id`, `name`) and `Deleted` (`kind`, `id`). Write a test asserting that `DropId<Created | Deleted>` equals `Omit<Created, "id"> | Omit<Deleted, "id">`. It fails with TS2344. Then fix `DropId`. Expected result: `tsc` reports no errors.
+
+<Solution>
+
+```ts title="ex_tt_omit.ts"
+import type { Equal, Expect } from "./tt_assert.ts";
+
+type Created = { kind: "created"; id: string; name: string };
+type Deleted = { kind: "deleted"; id: string };
+
+type DropId<T> = T extends unknown ? Omit<T, "id"> : never;
+
+export type DropIdCases = [
+  Expect<
+    Equal<
+      DropId<Created | Deleted>,
+      Omit<Created, "id"> | Omit<Deleted, "id">
+    >
+  >,
+];
+```
+
+The fix is the distributive form from [distribution and its control](../distributive-conditionals/).
+
+```bash frame="terminal"
+npx tsc --noEmit --ignoreConfig --pretty false --module nodenext \
+  --allowImportingTsExtensions ex_tt_omit.ts && echo "type tests pass"
+```
+
+```text
+type tests pass
+```
+
+</Solution>
+
+</Exercise>
+
+<Exercise title="Test the brands">
+
+Using `br_ids.ts` from [branded types](../branded-types/), assert that `UserId` and `OrderId` are **not** equal, that `orderId` returns `OrderId`, and that a plain string cannot be assigned to `OrderId`. Expected result: `tsc` reports no errors.
+
+<Solution>
+
+```ts title="ex_tt_brand.ts"
+import type { Equal, Expect } from "./tt_assert.ts";
+import { orderId, type OrderId, type UserId } from "./br_ids.ts";
+
+export type BrandCases = [
+  Expect<Equal<Equal<UserId, OrderId>, false>>,
+  Expect<Equal<ReturnType<typeof orderId>, OrderId>>,
+];
+
+export function rejectsPlainStrings(): void {
+  // @ts-expect-error a plain string is not an OrderId
+  const id: OrderId = "o_1";
+}
+```
+
+`Equal<Equal<X, Y>, false>` is how to assert that two types differ.
+
+```bash frame="terminal"
+npx tsc --noEmit --ignoreConfig --pretty false --module nodenext \
+  --allowImportingTsExtensions ex_tt_brand.ts && echo "type tests pass"
+```
+
+```text
+type tests pass
+```
+
+</Solution>
+
+</Exercise>
+
+## Summary
+
+- Mutual assignability misses `any`, `readonly` and optional differences; `Equal` does not.
+- `Expect<T extends true>` turns a `false` into error TS2344.
+- Keep positive cases in an exported tuple type and negative cases under `@ts-expect-error` in a function nobody calls.
+- Run `tsc --noEmit` before `node --test` so type tests fail the build like any other test.
+
+Next: decorators, which wrap class members when the class is defined.

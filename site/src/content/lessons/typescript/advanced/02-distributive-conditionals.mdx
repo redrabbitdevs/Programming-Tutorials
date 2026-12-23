@@ -1,0 +1,274 @@
+---
+language: typescript
+level: advanced
+module: Type-level programming
+order: 2
+title: Distribution and its control
+description: Predict when a conditional type splits a union apart, fix helpers like Omit that break on unions, and choose distribution on purpose.
+minVersion: "5.0"
+objectives:
+  - Predict whether a conditional type distributes over a union
+  - Explain why `keyof` and `Omit` lose information on a union
+  - Write distributive versions of helpers with `T extends unknown`
+  - Mix distributed and whole-union checks in one type
+estimatedMinutes: 35
+fundamentals: []
+---
+
+The [conditional types](../../intermediate/conditional-types/) lesson showed the rule: a conditional type whose checked type is a bare type parameter is applied to each member of a union separately. It also showed `[T] extends [U]`, which turns that off. This lesson is about the cases you meet in real code, where a union is split apart when you did not expect it, or kept whole when you needed it split.
+
+## When distribution happens
+
+Distribution needs all three: a conditional type, a type parameter standing alone on the left of `extends`, and a union passed in through that parameter.
+
+```ts title="dd_where.ts"
+type ViaParam<T> = T extends string ? "text" : "other";
+type Inline = string | number extends string ? "text" : "other";
+type Wrapped<T> = T[] extends string[] ? "text" : "other";
+
+const a: ViaParam<string | number>[] = ["text", "other"];
+const b: Inline = "other";
+const c: Wrapped<string | number> = "other";
+
+console.log(a, b, c);
+```
+
+`ViaParam<string | number>` is `"text" | "other"`: one answer per member. `Inline` writes the union directly, so it is tested whole and is only `"other"`. `Wrapped` checks `T[]`, which is not a bare parameter, so it does not distribute either.
+
+```bash frame="terminal"
+node dd_where.ts
+```
+
+```text
+[ 'text', 'other' ] other other
+```
+
+One union hides in plain sight: `boolean` is `true | false`. Any distributive helper given `boolean` answers twice. Assigning a wrong value is a quick way to see what a type became:
+
+```ts title="dd_boolean.ts"
+type Label<T> = T extends true ? "on" : "off";
+
+const label: Label<boolean> = "maybe";
+console.log(label);
+```
+
+The message prints the computed type.
+
+```bash frame="terminal"
+npx tsc --noEmit --ignoreConfig --pretty false dd_boolean.ts
+```
+
+```text
+dd_boolean.ts(3,7): error TS2322: Type '"maybe"' is not assignable to type '"off" | "on"'.
+```
+
+## Where a union is treated whole: keyof
+
+The opposite problem is more common. `keyof` on a union gives only the keys **every** member has, because those are the only keys safe to read on a value of the union type.
+
+```ts title="dd_keys.ts"
+type Circle = { kind: "circle"; id: string; radius: number };
+type Square = { kind: "square"; id: string; side: number };
+type Shape = Circle | Square;
+
+type Shared = keyof Shape;
+type AllKeys<T> = T extends unknown ? keyof T : never;
+
+const shared: Shared[] = ["kind", "id"];
+const all: AllKeys<Shape>[] = ["kind", "id", "radius", "side"];
+
+console.log(shared, all);
+```
+
+`T extends unknown` is always true, so it changes nothing except that it **forces** distribution: `keyof` now runs on `Circle` and on `Square` separately, and the results are joined.
+
+```bash frame="terminal"
+node dd_keys.ts
+```
+
+```text
+[ 'kind', 'id' ] [ 'kind', 'id', 'radius', 'side' ]
+```
+
+## Omit on a union
+
+[`Omit`](../../intermediate/built-in-utility-types/) is a mapped type over `keyof T`, so it inherits the problem. Dropping `id` from a [discriminated union](../../beginner/discriminated-unions/) also drops everything that is not shared:
+
+```ts title="dd_omit.ts"
+type Circle = { kind: "circle"; id: string; radius: number };
+type Square = { kind: "square"; id: string; side: number };
+type Shape = Circle | Square;
+
+type NewShape = Omit<Shape, "id">;
+
+const draft: NewShape = { kind: "circle", radius: 2 };
+console.log(draft);
+```
+
+`NewShape` is `{ kind: "circle" | "square" }`. The union, and with it narrowing on `kind`, is gone.
+
+```bash frame="terminal"
+npx tsc --noEmit --ignoreConfig --pretty false dd_omit.ts
+```
+
+```text
+dd_omit.ts(7,43): error TS2353: Object literal may only specify known properties, and 'radius' does not exist in type 'NewShape'.
+```
+
+The fix is the same wrapper. Apply `Omit` to each member and join the results:
+
+```ts title="dd_omit_fix.ts"
+type Circle = { kind: "circle"; id: string; radius: number };
+type Square = { kind: "square"; id: string; side: number };
+type Shape = Circle | Square;
+
+type DistributiveOmit<T, K extends PropertyKey> =
+  T extends unknown ? Omit<T, K> : never;
+
+type NewShape = DistributiveOmit<Shape, "id">;
+
+function area(shape: NewShape): number {
+  return shape.kind === "circle"
+    ? Math.round(Math.PI * shape.radius ** 2)
+    : shape.side ** 2;
+}
+
+const draft: NewShape = { kind: "circle", radius: 2 };
+console.log(area(draft), area({ kind: "square", side: 3 }));
+```
+
+`NewShape` is now `Omit<Circle, "id"> | Omit<Square, "id">`, and `shape.kind === "circle"` narrows again.
+
+```bash frame="terminal"
+node dd_omit_fix.ts
+```
+
+```text
+13 9
+```
+
+`K extends PropertyKey` instead of `keyof T` is deliberate: a key may exist in one member and not in another. `Pick` has the same limit as `Omit`, since its keys must be `keyof T`.
+
+## Choosing on purpose
+
+A short checklist for any conditional type you write:
+
+| You want | Write |
+|---|---|
+| One answer per member of the union | `T extends X ? ... : ...` with `T` a bare parameter |
+| One answer for the whole union | `[T] extends [X] ? ... : ...` |
+| An operator such as `keyof` or `Omit` applied per member | wrap it: `T extends unknown ? Op<T> : never` |
+| To pass `never` safely | `[T] extends [never]` first, since `never` distributes to `never` |
+
+## Common pitfalls
+
+- **Testing a helper only with single types.** Every helper should be tried with a union and with `boolean`, as in [testing types](../testing-types/).
+- **Using `keyof` on a union to list "all fields".** It lists the shared fields. Use the distributive form.
+- **Wrapping in brackets by reflex.** `[T]` stops filtering too: `Exclude` and `Extract` only work because they distribute.
+
+## Exercises
+
+<Exercise title="Members with a key">
+
+Write `HasKey<T, K extends PropertyKey>`, which keeps the members of a union that have key `K`. Apply it to a union of `Circle`, `Square` and `Ring` (a ring has `radius` and `inner`), keep those with `radius`, and print their radii. Expected output: `[ 1, 2 ]`.
+
+<Solution>
+
+```ts title="ex_dd_has_key.ts"
+type Circle = { kind: "circle"; radius: number };
+type Square = { kind: "square"; side: number };
+type Ring = { kind: "ring"; radius: number; inner: number };
+type Shape = Circle | Square | Ring;
+
+type HasKey<T, K extends PropertyKey> =
+  T extends unknown ? (K extends keyof T ? T : never) : never;
+
+type Round = HasKey<Shape, "radius">;
+
+const round: Round[] = [
+  { kind: "circle", radius: 1 },
+  { kind: "ring", radius: 2, inner: 1 },
+];
+console.log(round.map((shape) => shape.radius));
+```
+
+```text
+[ 1, 2 ]
+```
+
+Every member of `Round` has `radius`, so `shape.radius` needs no narrowing.
+
+</Solution>
+
+</Exercise>
+
+<Exercise title="Is it a union?">
+
+Write `IsUnion<T>`, which is `true` for a union and `false` for a single type. Hint: add a second parameter with default `T`. It keeps the whole union while `T` is split, so you can compare one member with the whole. Check `"a"`, `"a" | "b"` and `boolean`. Expected output: `false true true`.
+
+<Solution>
+
+```ts title="ex_dd_is_union.ts"
+type IsUnion<T, Whole = T> =
+  T extends unknown ? ([Whole] extends [T] ? false : true) : never;
+
+const one: IsUnion<"a"> = false;
+const two: IsUnion<"a" | "b"> = true;
+const flag: IsUnion<boolean> = true;
+
+console.log(one, two, flag);
+```
+
+```text
+false true true
+```
+
+For `"a" | "b"`, the member `"a"` is compared with the whole `"a" | "b"`, which does not fit, so the answer is `true`.
+
+</Solution>
+
+</Exercise>
+
+<Exercise title="One handler per kind">
+
+Write `Handlers<T extends { kind: string }>`, an object type with one property per `kind`, where each property is a function taking only that member of the union. Use it to write `area` handlers for circles and squares, then call both. Expected output: `13`, then `9`.
+
+<Solution>
+
+```ts title="ex_dd_handlers.ts"
+type Circle = { kind: "circle"; radius: number };
+type Square = { kind: "square"; side: number };
+type Shape = Circle | Square;
+
+type Handlers<T extends { kind: string }> = {
+  [K in T["kind"]]: (shape: Extract<T, { kind: K }>) => number;
+};
+
+const area: Handlers<Shape> = {
+  circle: (shape) => Math.round(Math.PI * shape.radius ** 2),
+  square: (shape) => shape.side ** 2,
+};
+
+console.log(area.circle({ kind: "circle", radius: 2 }));
+console.log(area.square({ kind: "square", side: 3 }));
+```
+
+```text
+13
+9
+```
+
+`Extract` distributes over `T` and keeps the member whose `kind` is `K`.
+
+</Solution>
+
+</Exercise>
+
+## Summary
+
+- Distribution needs a conditional type, a bare type parameter on the left of `extends`, and a union passed through it. `boolean` counts as a union.
+- `keyof` and `Omit` treat a union as a whole and keep only shared keys.
+- `T extends unknown ? Op<T> : never` applies any operator per member.
+- `[T] extends [X]` tests the whole union; use it when filtering is not what you want.
+
+Next: variance, or why a `Dog[]` may stand in for an `Animal[]` but a dog handler may not stand in for an animal handler.

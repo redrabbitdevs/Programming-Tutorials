@@ -1,0 +1,366 @@
+---
+language: typescript
+level: advanced
+module: Type-level programming
+order: 1
+title: Recursive types
+description: Describe trees, JSON and nested objects with types that refer to themselves, and know where the compiler stops following them.
+minVersion: "5.0"
+objectives:
+  - Write a type alias that refers to itself, such as a JSON value or a tree
+  - Walk a recursive structure with a typed recursive function
+  - Compute a union of key paths with a recursive mapped type
+  - Recognise error TS2589 and keep recursion in tail position
+estimatedMinutes: 40
+fundamentals: ["fundamentals/beginner/11-recursion", "fundamentals/beginner/17-trees-and-graphs"]
+---
+
+Data is often nested to any depth: a folder holds folders, a comment holds replies, a JSON value holds JSON values. A **recursive type** describes such data by naming itself in its own definition. This lesson assumes you know [recursion](../../../fundamentals/beginner/recursion/) and [trees](../../../fundamentals/beginner/trees-and-graphs/) as ideas, and the [mapped](../../intermediate/mapped-types/) and [conditional](../../intermediate/conditional-types/) types of the intermediate level.
+
+## A JSON value
+
+`JSON.parse` returns `any`, and `JSON.stringify` accepts anything. A type for the values JSON can actually hold has six cases, two of which contain more JSON:
+
+```ts title="rt_json.ts"
+type Json =
+  | string
+  | number
+  | boolean
+  | null
+  | Json[]
+  | { [key: string]: Json };
+
+const config: Json = {
+  name: "shop",
+  port: 8080,
+  tags: ["web", "api"],
+  db: { host: "localhost", replica: null },
+};
+
+console.log(JSON.stringify(config));
+```
+
+`Json` appears on its own right-hand side, inside an array type and an [index signature](../../beginner/index-signatures-and-records/). That is allowed because the self-reference sits inside an object or array type, so the compiler can expand it one level at a time when it checks a value.
+
+```bash frame="terminal"
+node rt_json.ts
+```
+
+```text
+{"name":"shop","port":8080,"tags":["web","api"],"db":{"host":"localhost","replica":null}}
+```
+
+A value that JSON cannot represent, such as a function, is rejected at any depth:
+
+```ts title="rt_json_bad.ts"
+type Json =
+  | string
+  | number
+  | boolean
+  | null
+  | Json[]
+  | { [key: string]: Json };
+
+const saved: Json = {
+  retries: 3,
+  onFail: () => "retry",
+};
+
+console.log(saved);
+```
+
+The error names the property that broke the rule.
+
+```bash frame="terminal"
+npx tsc --noEmit --ignoreConfig --pretty false rt_json_bad.ts
+```
+
+```text
+rt_json_bad.ts(9,7): error TS2322: Type '{ retries: number; onFail: () => string; }' is not assignable to type 'Json'.
+  Types of property 'onFail' are incompatible.
+    Type '() => string' is not assignable to type 'Json | undefined'.
+```
+
+## A tree and its walker
+
+A generic tree node holds a value and a list of child nodes of the same type. The function that walks it is recursive in the same shape:
+
+```ts title="rt_tree.ts"
+type Tree<T> = {
+  value: T;
+  children: Tree<T>[];
+};
+
+function show<T>(node: Tree<T>, indent = ""): void {
+  console.log(indent + String(node.value));
+  for (const child of node.children) {
+    show(child, indent + "  ");
+  }
+}
+```
+
+Inside the loop, `child` is a `Tree<T>`, so the recursive call needs no annotation and no cast. A leaf is a node with an empty `children` array:
+
+```ts title="rt_tree.ts (continued)"
+const files: Tree<string> = {
+  value: "src",
+  children: [
+    { value: "index.ts", children: [] },
+    { value: "lib", children: [{ value: "util.ts", children: [] }] },
+  ],
+};
+
+show(files);
+```
+
+Each level of recursion adds two spaces of indent.
+
+```bash frame="terminal"
+node rt_tree.ts
+```
+
+```text
+src
+  index.ts
+  lib
+    util.ts
+```
+
+## Recursive type operators
+
+Recursion also works in types that compute other types. `Paths<T>` lists every dotted key path of an object, such as `"server.port"`:
+
+```ts title="rt_paths.ts"
+type Paths<T> = {
+  [K in keyof T & string]: T[K] extends object
+    ? K | `${K}.${Paths<T[K]>}`
+    : K;
+}[keyof T & string];
+
+const settings = {
+  server: { host: "localhost", port: 8080 },
+  debug: false,
+};
+
+type SettingPath = Paths<typeof settings>;
+
+const watched: SettingPath[] = ["server.port", "debug", "server"];
+console.log(watched);
+```
+
+Read it in three steps. The mapped type gives each key a value: the key itself, plus, for an object property, the key joined to the paths inside it. `keyof T & string` keeps only string keys, because a [template literal type](../../intermediate/template-literal-types/) cannot hold a symbol. The final `[keyof T & string]` is an [indexed access](../../intermediate/indexed-access-types/) that collects all those values into one union.
+
+```bash frame="terminal"
+node rt_paths.ts
+```
+
+```text
+[ 'server.port', 'debug', 'server' ]
+```
+
+A typo in a path is now a compile error, with a suggestion:
+
+```ts title="rt_paths_bad.ts"
+type Paths<T> = {
+  [K in keyof T & string]: T[K] extends object
+    ? K | `${K}.${Paths<T[K]>}`
+    : K;
+}[keyof T & string];
+
+const settings = {
+  server: { host: "localhost", port: 8080 },
+  debug: false,
+};
+
+const watched: Paths<typeof settings> = "server.prot";
+console.log(watched);
+```
+
+The compiler compares the string with every member of the union and names the closest.
+
+```bash frame="terminal"
+npx tsc --noEmit --ignoreConfig --pretty false rt_paths_bad.ts
+```
+
+```text
+rt_paths_bad.ts(12,7): error TS2820: Type '"server.prot"' is not assignable to type 'Paths<{ server: { host: string; port: number; }; debug: boolean; }>'. Did you mean '"server.port"'?
+```
+
+## How deep the compiler goes
+
+The compiler expands recursive types lazily, but a type that computes something has to be fully worked out. To avoid running forever, it stops and reports error TS2589 when an instantiation gets too deep. How deep depends on the shape of the type.
+
+When the recursive call is the whole result of a conditional branch, the call is in **tail position**. The compiler then runs it as a loop and allows about 1,000 steps. This type builds a tuple of `N` zeros by carrying the work done so far in an accumulator, `Acc`:
+
+```ts title="rt_tail.ts"
+type Zeros<N extends number, Acc extends 0[] = []> =
+  Acc["length"] extends N ? Acc : Zeros<N, [...Acc, 0]>;
+
+const size: Zeros<999>["length"] = 999;
+console.log(size);
+```
+
+`Acc["length"]` is the tuple's length as a number literal type, and `[...Acc, 0]` is a [variadic tuple](../../intermediate/infer-keyword/) one element longer. `Zeros<1000>` already fails.
+
+```bash frame="terminal"
+node rt_tail.ts
+```
+
+```text
+999
+```
+
+Move the same work out of tail position, by wrapping the recursive call in a tuple, and the limit drops sharply:
+
+```ts title="rt_nontail.ts"
+type Zeros<N extends number, Acc extends 0[] = []> =
+  Acc["length"] extends N ? [] : [0, ...Zeros<N, [...Acc, 0]>];
+
+const size: Zeros<60>["length"] = 60;
+console.log(size);
+```
+
+On TypeScript 7.0.2 this version fails a little under 50 steps.
+
+```bash frame="terminal"
+npx tsc --noEmit --ignoreConfig --pretty false rt_nontail.ts
+```
+
+```text
+rt_nontail.ts(4,13): error TS2589: Type instantiation is excessively deep and possibly infinite.
+```
+
+TypeScript 7.1 reports the same line as error TS5114, "Instantiations of type 'Zeros' appear infinitely circular". The cause and the fix are the same.
+
+Data types such as `Json` and `Tree<T>` are not affected: checking a value only expands them as deep as the value goes. The limit matters for types that compute, like `Paths` on a very deep object.
+
+## Common pitfalls
+
+- **Recursion with no base case.** A conditional type that always calls itself fails with TS2589. Write the stopping branch first.
+- **Non-tail recursion over long inputs.** If a type walks a long string or tuple, carry the result in an accumulator parameter so the call is in tail position.
+- **Expecting runtime checks.** `Json` describes data; it does not check what `JSON.parse` returns. Validate first, as in [validating unknown data](../../intermediate/unknown-at-boundaries/).
+- **Reaching for recursion too early.** If the data has a fixed depth of two, write two levels. Recursive types make error messages longer.
+
+## Exercises
+
+<Exercise title="Count the replies">
+
+Write a `Reply` type with an `author` and a list of `replies` of the same type. Write `countReplies(reply)` that counts a reply and everything under it. Build a thread where `ana` has two replies and one of those has a reply of its own. Expected output: `4`.
+
+<Solution>
+
+```ts title="ex_rt_thread.ts"
+type Reply = {
+  author: string;
+  replies: Reply[];
+};
+
+function countReplies(reply: Reply): number {
+  let total = 1;
+  for (const child of reply.replies) {
+    total += countReplies(child);
+  }
+  return total;
+}
+
+const thread: Reply = {
+  author: "ana",
+  replies: [
+    { author: "ben", replies: [{ author: "ana", replies: [] }] },
+    { author: "cy", replies: [] },
+  ],
+};
+
+console.log(countReplies(thread));
+```
+
+```text
+4
+```
+
+</Solution>
+
+</Exercise>
+
+<Exercise title="Count the leaves of a JSON value">
+
+Using the `Json` type, write `countLeaves(value: Json): number`, which counts the strings, numbers, booleans and `null`s anywhere in the value. Call it on `{ id: 7, items: ["pen", "ink"], gift: { note: null } }`. Expected output: `4`.
+
+<Solution>
+
+```ts title="ex_rt_leaves.ts"
+type Json =
+  | string
+  | number
+  | boolean
+  | null
+  | Json[]
+  | { [key: string]: Json };
+
+function countLeaves(value: Json): number {
+  if (Array.isArray(value)) {
+    return value.reduce((sum: number, item) => sum + countLeaves(item), 0);
+  }
+  if (value !== null && typeof value === "object") {
+    return countLeaves(Object.values(value));
+  }
+  return 1;
+}
+
+const order: Json = { id: 7, items: ["pen", "ink"], gift: { note: null } };
+console.log(countLeaves(order));
+```
+
+```text
+4
+```
+
+`Array.isArray` narrows to `Json[]`. After it, `typeof value === "object"` with `null` excluded leaves only the object case, and `Object.values` turns it into an array of `Json`.
+
+</Solution>
+
+</Exercise>
+
+<Exercise title="Flatten nested arrays">
+
+Declare `type Nested<T> = T | Nested<T>[]`, a value or an array of nested values. Write `flatten<T>(items: Nested<T>[]): T[]` and call it on `[1, [2, [3, [4]]], 5]`, assigning the result to a `number[]`. Expected output: `[ 1, 2, 3, 4, 5 ]`.
+
+<Solution>
+
+```ts title="ex_rt_nested.ts"
+type Nested<T> = T | Nested<T>[];
+
+function flatten<T>(items: Nested<T>[]): T[] {
+  const result: T[] = [];
+  for (const item of items) {
+    if (Array.isArray(item)) {
+      result.push(...flatten(item));
+    } else {
+      result.push(item);
+    }
+  }
+  return result;
+}
+
+const numbers: number[] = flatten([1, [2, [3, [4]]], 5]);
+console.log(numbers);
+```
+
+```text
+[ 1, 2, 3, 4, 5 ]
+```
+
+TypeScript infers `T` as `number` from the innermost values.
+
+</Solution>
+
+</Exercise>
+
+## Summary
+
+- A type alias may name itself inside an object, array or tuple type: `Json`, `Tree<T>`.
+- Recursive functions over recursive types need no casts; the loop variable already has the node type.
+- Recursive mapped and conditional types compute types such as key paths.
+- Deep computation fails with TS2589. Tail-position recursion with an accumulator reaches about 1,000 steps; other shapes stop much sooner.
+
+Next: how conditional types spread over unions, and how to control it.

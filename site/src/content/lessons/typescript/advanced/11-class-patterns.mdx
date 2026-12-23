@@ -1,0 +1,369 @@
+---
+language: typescript
+level: advanced
+module: Classes, decorators and resources
+order: 11
+title: Mixins and advanced class typing
+description: Type mixin functions that add behaviour to any class, constrain what they accept, name the classes they produce, and accept abstract classes with abstract construct signatures.
+minVersion: "5.0"
+objectives:
+  - Write a mixin function with a constructor type parameter
+  - Constrain a mixin to classes whose instances have certain members
+  - Name a mixed class's instance type with `InstanceType`
+  - Accept abstract classes with `abstract new`
+estimatedMinutes: 35
+fundamentals: []
+---
+
+A class can extend only one other class. A **mixin** is a function that takes a class and returns a subclass with extra members, so several of them can be stacked. [Inheritance and composition](../../../javascript/intermediate/inheritance-composition/) shows the JavaScript pattern and when composition is the better choice. Here you will type it. Mixins are plain classes and functions, so every example runs with `node`.
+
+## A constructor type
+
+A mixin's parameter is a class, so its type is a [construct signature](../../intermediate/generic-types-and-classes/): something you can call with `new`. One alias serves every mixin:
+
+```ts title="mx_timestamped.ts"
+type Constructor<T = object> = new (...args: any[]) => T;
+
+function Timestamped<Base extends Constructor>(base: Base) {
+  return class extends base {
+    createdAt = new Date(Date.UTC(2026, 0, 1));
+  };
+}
+
+class User {
+  name: string;
+  constructor(name: string) {
+    this.name = name;
+  }
+}
+
+const StampedUser = Timestamped(User);
+const ada = new StampedUser("Ada");
+console.log(ada.name, ada.createdAt.toISOString());
+```
+
+The generic `Base` remembers exactly which class came in, so the result has `User`'s constructor parameters and members plus `createdAt`. The fixed date keeps the output stable; real code would use `new Date()`.
+
+```bash frame="terminal"
+node mx_timestamped.ts
+```
+
+```text
+Ada 2026-01-01T00:00:00.000Z
+```
+
+## Why any[] here
+
+This is one of the few places where `any` is required. A class expression that extends a type parameter must accept any constructor arguments, and TypeScript checks for exactly that form. `unknown[]` is rejected:
+
+```ts title="mx_rest_bad.ts"
+type Constructor<T = object> = new (...args: unknown[]) => T;
+
+function Timestamped<Base extends Constructor>(base: Base) {
+  return class extends base {
+    createdAt = new Date(0);
+  };
+}
+
+console.log(Timestamped(class {}).name);
+```
+
+The message states the rule.
+
+```bash frame="terminal"
+npx tsc --noEmit --ignoreConfig --pretty false mx_rest_bad.ts
+```
+
+```text
+mx_rest_bad.ts(4,10): error TS2545: A mixin class must have a constructor with a single rest parameter of type 'any[]'.
+```
+
+If your lint setup bans `any` ([linting TypeScript](../../intermediate/linting-typescript/)), allow it on this one line. The `any` does not leak: callers still see the base class's real constructor.
+
+## Constrained mixins
+
+A mixin that uses a member of the base class says so in the constraint. `Constructor<{ name: string }>` accepts only classes whose instances have a `name`:
+
+```ts title="mx_needs.ts"
+type Constructor<T = object> = new (...args: any[]) => T;
+
+function Greets<Base extends Constructor<{ name: string }>>(base: Base) {
+  return class extends base {
+    greet(): string {
+      return `hello from ${this.name}`;
+    }
+  };
+}
+
+class Robot {
+  name = "R2";
+}
+
+class Rock {
+  weight = 10;
+}
+
+const GreetingRobot = Greets(Robot);
+const GreetingRock = Greets(Rock);
+```
+
+Inside the mixin, `this.name` is known to be a `string`. Applying it to a class without `name` is an error at the call:
+
+```bash frame="terminal"
+npx tsc --noEmit --ignoreConfig --pretty false mx_needs.ts
+```
+
+```text
+mx_needs.ts(20,29): error TS2345: Argument of type 'typeof Rock' is not assignable to parameter of type 'Constructor<{ name: string; }>'.
+  Property 'name' is missing in type 'Rock' but required in type '{ name: string; }'.
+```
+
+## Naming the result
+
+A mixin returns an anonymous class, so there is no type name to write in a parameter. [`InstanceType`](../../intermediate/generic-types-and-classes/) gets the type of its instances, and since types and values live in separate namespaces, the type can reuse the value's name:
+
+```ts title="mx_instance.ts"
+type Constructor<T = object> = new (...args: any[]) => T;
+
+function Timestamped<Base extends Constructor>(base: Base) {
+  return class extends base {
+    createdAt = new Date(Date.UTC(2026, 0, 1));
+  };
+}
+
+class Note {
+  text = "buy milk";
+}
+
+const StampedNote = Timestamped(Note);
+type StampedNote = InstanceType<typeof StampedNote>;
+
+function describe(note: StampedNote): string {
+  return `${note.text} (${note.createdAt.getUTCFullYear()})`;
+}
+
+console.log(describe(new StampedNote()));
+```
+
+Now `StampedNote` works both as a class to construct and as a type to annotate, just like an ordinary class name.
+
+```bash frame="terminal"
+node mx_instance.ts
+```
+
+```text
+buy milk (2026)
+```
+
+## Abstract classes and abstract new
+
+An `abstract` class cannot be constructed, so it does not fit `new () => object`. A parameter that only needs to inspect a class, or extend it, can use an **abstract construct signature**, `abstract new () => object`, which accepts abstract and concrete classes alike:
+
+```ts title="mx_abstract.ts"
+abstract class Shape {
+  abstract area(): number;
+}
+
+class Square extends Shape {
+  area(): number {
+    return 4;
+  }
+}
+
+function concreteName(cls: new () => object): string {
+  return cls.name;
+}
+
+function anyName(cls: abstract new () => object): string {
+  return cls.name;
+}
+
+console.log(anyName(Shape), anyName(Square), concreteName(Square));
+```
+
+Inside `anyName`, calling `new cls()` would be an error, which is exactly the protection you want.
+
+```bash frame="terminal"
+node mx_abstract.ts
+```
+
+```text
+Shape Square Square
+```
+
+Passing the abstract class where a concrete constructor is required is rejected:
+
+```ts title="mx_abstract_bad.ts"
+abstract class Shape {
+  abstract area(): number;
+}
+
+function concreteName(cls: new () => object): string {
+  return cls.name;
+}
+
+console.log(concreteName(Shape));
+```
+
+The second line of the message names the reason.
+
+```bash frame="terminal"
+npx tsc --noEmit --ignoreConfig --pretty false mx_abstract_bad.ts
+```
+
+```text
+mx_abstract_bad.ts(9,26): error TS2345: Argument of type 'typeof Shape' is not assignable to parameter of type 'new () => object'.
+  Cannot assign an abstract constructor type to a non-abstract constructor type.
+```
+
+With `abstract new` in the `Constructor` alias, a mixin can also extend abstract classes; the third exercise does that.
+
+## When not to use a mixin
+
+Every mixin adds a level to the prototype chain, and a stack of them makes error messages and stack traces harder to read. Two mixins that define the same member silently override each other. If the behaviour does not need `this` of the host class, a plain object held in a field (composition) is simpler and easier to test.
+
+## Common pitfalls
+
+- **`unknown[]` in the constructor type.** Mixins require `any[]` (TS2545).
+- **Forgetting the constraint.** Without `Constructor<{ name: string }>`, `this.name` inside the mixin is an error, and the temptation is a cast.
+- **Annotating the mixin's return type by hand.** Let TypeScript infer it; a hand-written type usually loses the base class's members.
+- **`private` and `protected` in mixin classes.** Exported anonymous classes cannot have them when declarations are emitted; use `#private` fields.
+
+## Exercises
+
+<Exercise title="Serializable">
+
+Write a `Serializable` mixin that adds `serialize(): string`, returning `JSON.stringify(this)`. Stack it on `Timestamped` (fixed date as above) applied to a `Task` class with a `title`. Expected output: `{"title":"write tests","createdAt":"2026-01-01T00:00:00.000Z"}`.
+
+<Solution>
+
+```ts title="ex_mx_serializable.ts"
+type Constructor<T = object> = new (...args: any[]) => T;
+
+function Timestamped<Base extends Constructor>(base: Base) {
+  return class extends base {
+    createdAt = new Date(Date.UTC(2026, 0, 1));
+  };
+}
+
+function Serializable<Base extends Constructor>(base: Base) {
+  return class extends base {
+    serialize(): string {
+      return JSON.stringify(this);
+    }
+  };
+}
+```
+
+Stack them, innermost first:
+
+```ts title="ex_mx_serializable.ts (continued)"
+class Task {
+  title = "write tests";
+}
+
+const SavedTask = Serializable(Timestamped(Task));
+console.log(new SavedTask().serialize());
+```
+
+```text
+{"title":"write tests","createdAt":"2026-01-01T00:00:00.000Z"}
+```
+
+</Solution>
+
+</Exercise>
+
+<Exercise title="Activatable">
+
+Write an `Activatable` mixin for classes whose instances have `id: string`. It adds `active = false` and `activate(): string`, which sets `active` and returns `<id> is active`. Apply it to an `Account` with `id = "acc-7"` and print `active` before and after. Expected output: `false acc-7 is active true`.
+
+<Solution>
+
+```ts title="ex_mx_activatable.ts"
+type Constructor<T = object> = new (...args: any[]) => T;
+
+function Activatable<Base extends Constructor<{ id: string }>>(base: Base) {
+  return class extends base {
+    active = false;
+
+    activate(): string {
+      this.active = true;
+      return `${this.id} is active`;
+    }
+  };
+}
+
+class Account {
+  id = "acc-7";
+}
+
+const account = new (Activatable(Account))();
+console.log(account.active, account.activate(), account.active);
+```
+
+```text
+false acc-7 is active true
+```
+
+Arguments are evaluated left to right, so the first `active` is read before `activate` runs.
+
+</Solution>
+
+</Exercise>
+
+<Exercise title="An abstract mixin">
+
+Write a `Described` mixin that accepts abstract classes (`abstract new (...args: any[]) => object`) and returns an abstract class with an abstract `label(): string` and a `describe()` method returning `This is <label>.`. Extend `Described(Animal)`, where `Animal` is abstract with `legs = 4`, in a `Dog` class. Expected output: `This is a dog with 4 legs.`.
+
+<Solution>
+
+```ts title="ex_mx_abstract.ts"
+type AbstractConstructor<T = object> = abstract new (...args: any[]) => T;
+
+function Described<Base extends AbstractConstructor>(base: Base) {
+  abstract class WithDescription extends base {
+    abstract label(): string;
+    describe(): string {
+      return `This is ${this.label()}.`;
+    }
+  }
+  return WithDescription;
+}
+```
+
+An abstract class expression cannot be written inline, so the mixin declares a named one and returns it.
+
+```ts title="ex_mx_abstract.ts (continued)"
+abstract class Animal {
+  legs = 4;
+}
+
+class Dog extends Described(Animal) {
+  label(): string {
+    return `a dog with ${this.legs} legs`;
+  }
+}
+
+console.log(new Dog().describe());
+```
+
+```text
+This is a dog with 4 legs.
+```
+
+Leave out `label` in `Dog` and the compiler reports that `Dog` does not implement it.
+
+</Solution>
+
+</Exercise>
+
+## Summary
+
+- A mixin is a generic function over `Base extends Constructor`, returning `class extends base { ... }`.
+- The constructor type must use `...args: any[]`.
+- `Constructor<{ member: Type }>` constrains which classes a mixin accepts.
+- `InstanceType<typeof Mixed>` names the instance type; reuse the class's name for it.
+- `abstract new` accepts abstract classes and lets mixins extend them.
+
+Next module: writing declaration files for JavaScript libraries.

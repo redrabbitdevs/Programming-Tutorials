@@ -1,0 +1,358 @@
+---
+language: typescript
+level: advanced
+module: Type-level programming
+order: 3
+title: Variance
+description: Work out when a generic type built from a subtype may stand in for the one built from its supertype, and where TypeScript lets an unsound assignment through.
+minVersion: "5.0"
+objectives:
+  - Define covariance and contravariance with an example of each
+  - Explain why arrays and methods are checked loosely, and what that costs
+  - Use property syntax to get strict checks on callbacks
+  - Declare variance with `in` and `out` annotations
+estimatedMinutes: 40
+fundamentals: []
+---
+
+A `Dog` is an `Animal`, so a `Dog` may go wherever an `Animal` is expected. The question of this lesson is what that means for types built from them: is a `Dog[]` an `Animal[]`? Is a function that handles dogs a function that handles animals? **Variance** is the name for the answer. The examples share two types:
+
+```ts
+type Animal = { name: string };
+type Dog = Animal & { bark(): string };
+```
+
+## Covariance: reading
+
+A type is **covariant** in `T` when it follows the same direction: `Box<Dog>` may be used as `Box<Animal>`. That is safe when you only **read** a `T` out. Arrays are covariant in TypeScript, but you can also write to them:
+
+```ts title="va_array.ts"
+type Animal = { name: string };
+type Dog = Animal & { bark(): string };
+
+const dogs: Dog[] = [{ name: "Rex", bark: () => "woof" }];
+const animals: Animal[] = dogs;
+
+animals.push({ name: "Tom" });
+
+for (const dog of dogs) {
+  console.log(dog.name, typeof dog.bark);
+}
+```
+
+`animals` and `dogs` are one array. Pushing a plain animal through the wider type puts a dog without `bark` into `dogs`, and the compiler says nothing.
+
+```bash frame="terminal"
+node va_array.ts
+```
+
+```text
+Rex function
+Tom undefined
+```
+
+This is a known, deliberate hole: checking arrays strictly would reject a great deal of correct code. A read-only view closes it, because a [`readonly` array](../../intermediate/readonly-and-immutability/) has no methods that write:
+
+```ts title="va_readonly.ts"
+type Animal = { name: string };
+type Dog = Animal & { bark(): string };
+
+const dogs: Dog[] = [{ name: "Rex", bark: () => "woof" }];
+const animals: readonly Animal[] = dogs;
+
+animals.push({ name: "Tom" });
+console.log(animals.length);
+```
+
+The assignment is still allowed; the write is not.
+
+```bash frame="terminal"
+npx tsc --noEmit --ignoreConfig --pretty false va_readonly.ts
+```
+
+```text
+va_readonly.ts(7,9): error TS2339: Property 'push' does not exist on type 'readonly Animal[]'.
+```
+
+## Contravariance: writing
+
+A function **receives** its parameter, so the direction flips. A handler of any animal can handle a dog, but a handler of dogs cannot handle any animal. A type that flips the direction is **contravariant**.
+
+```ts title="va_params.ts"
+type Animal = { name: string };
+type Dog = Animal & { bark(): string };
+type Handler<T> = (value: T) => void;
+
+const onAnimal: Handler<Animal> = (animal) => console.log(animal.name);
+const onDog: Handler<Dog> = onAnimal;
+
+const onEveryAnimal: Handler<Animal> = (dog: Dog) => console.log(dog.bark());
+
+onDog({ name: "Rex", bark: () => "woof" });
+onEveryAnimal({ name: "Tom" });
+```
+
+Line 6 is fine. Line 8 would call `bark` on a cat, and is rejected.
+
+```bash frame="terminal"
+npx tsc --noEmit --ignoreConfig --pretty false va_params.ts
+```
+
+```text
+va_params.ts(8,7): error TS2322: Type '(dog: Dog) => void' is not assignable to type 'Handler<Animal>'.
+  Types of parameters 'dog' and 'value' are incompatible.
+    Type 'Animal' is not assignable to type 'Dog'.
+      Property 'bark' is missing in type 'Animal' but required in type '{ bark(): string; }'.
+```
+
+This check comes from the [`strictFunctionTypes`](https://www.typescriptlang.org/tsconfig/#strictFunctionTypes) option, part of [`strict`](../../intermediate/tsconfig-in-depth/).
+
+## Methods are the exception
+
+`strictFunctionTypes` applies to function **types** and properties written with them. It does not apply to methods written with method syntax, whose parameters are checked in both directions (**bivariance**). The same handler, declared as a method, is accepted:
+
+```ts title="va_method.ts"
+type Animal = { name: string };
+type Dog = Animal & { bark(): string };
+
+interface Listener {
+  handle(animal: Animal): void;
+}
+
+const dogListener: Listener = {
+  handle(dog: Dog) {
+    console.log(dog.bark());
+  },
+};
+
+try {
+  dogListener.handle({ name: "Tom" });
+} catch (error) {
+  console.log(String(error));
+}
+```
+
+It compiles and fails at run time.
+
+```bash frame="terminal"
+node va_method.ts
+```
+
+```text
+TypeError: dog.bark is not a function
+```
+
+Methods are bivariant so that types like `Array<T>`, whose methods take `T`, stay covariant. When you design a callback API, write the member as a property with a function type, and you get the strict check:
+
+```ts title="va_property.ts"
+type Animal = { name: string };
+type Dog = Animal & { bark(): string };
+
+interface Listener {
+  handle: (animal: Animal) => void;
+}
+
+const dogListener: Listener = {
+  handle(dog: Dog) {
+    console.log(dog.bark());
+  },
+};
+
+dogListener.handle({ name: "Tom" });
+```
+
+The object literal still uses method syntax; what matters is how `Listener` declares `handle`.
+
+```bash frame="terminal"
+npx tsc --noEmit --ignoreConfig --pretty false va_property.ts
+```
+
+```text
+va_property.ts(9,3): error TS2322: Type '(dog: Dog) => void' is not assignable to type '(animal: Animal) => void'.
+  Types of parameters 'dog' and 'animal' are incompatible.
+    Type 'Animal' is not assignable to type 'Dog'.
+      Property 'bark' is missing in type 'Animal' but required in type '{ bark(): string; }'.
+```
+
+## Declaring variance with in and out
+
+TypeScript normally measures a generic type's variance by looking at how its members use `T`. You can state it instead: `out T` for a parameter that is only produced, `in T` for one that is only consumed, and `in out T` for both.
+
+```ts title="va_annotate.ts"
+type Animal = { name: string };
+type Dog = Animal & { bark(): string };
+
+interface Source<out T> {
+  next(): T;
+}
+
+interface Sink<in T> {
+  send(value: T): void;
+}
+
+const rex: Dog = { name: "Rex", bark: () => "woof" };
+const dogSource: Source<Dog> = { next: () => rex };
+const animalSink: Sink<Animal> = { send: (animal) => console.log(animal.name) };
+
+const source: Source<Animal> = dogSource;
+const sink: Sink<Dog> = animalSink;
+
+sink.send(dogSource.next());
+console.log(source.next().name);
+```
+
+Both assignments go in the safe direction.
+
+```bash frame="terminal"
+node va_annotate.ts
+```
+
+```text
+Rex
+Rex
+```
+
+The compiler checks an annotation against the members, so a wrong one is an error:
+
+```ts title="va_annotate_bad.ts"
+interface Source<in T> {
+  next(): T;
+}
+
+const numbers: Source<number> = { next: () => 1 };
+console.log(numbers.next());
+```
+
+`next` returns `T`, so `T` cannot be `in` only. The message uses `sub-T` and `super-T` for "a subtype of `T`" and "a supertype of `T`".
+
+```bash frame="terminal"
+npx tsc --noEmit --ignoreConfig --pretty false va_annotate_bad.ts
+```
+
+```text
+va_annotate_bad.ts(1,18): error TS2636: Type 'Source<super-T>' is not assignable to type 'Source<sub-T>' as implied by variance annotation.
+  The types returned by 'next()' are incompatible between these types.
+    Type 'super-T' is not assignable to type 'sub-T'.
+```
+
+An annotation never changes how a type behaves in a structural comparison, so it cannot fix a loose method. Write one only when it matches what the members already do: to document intent, to confirm a variance while debugging, or, rarely, to save the compiler work on a type a profiler showed to be slow ([variance annotations](https://www.typescriptlang.org/docs/handbook/2/generics.html#variance-annotations)). Most code never needs them.
+
+## Common pitfalls
+
+- **Assuming every assignment that compiles is safe.** Mutable arrays and method parameters are checked loosely.
+- **Declaring callbacks as methods.** `onSave(e: SaveEvent): void` in an interface accepts handlers that need more than `SaveEvent`. Write `onSave: (e: SaveEvent) => void`.
+- **Annotating to change behaviour.** An annotation that disagrees with the members fails with TS2636, and a stricter one does not make method syntax strict. Fix the members instead.
+
+## Exercises
+
+<Exercise title="A door that checks its handler">
+
+A `Door` has an `onEnter` handler that receives any `Animal`. Declare it so that a handler needing a `Dog` is rejected, prove it with a `// @ts-expect-error` line, then set a handler that works for every animal and call it with `{ name: "Tom" }`. Expected output: `Tom arrived`.
+
+<Solution>
+
+```ts title="ex_va_events.ts"
+type Animal = { name: string };
+type Dog = Animal & { bark(): string };
+
+interface Door {
+  onEnter: (animal: Animal) => void;
+}
+
+const door: Door = {
+  // @ts-expect-error a Dog handler cannot take every Animal
+  onEnter: (dog: Dog) => console.log(dog.bark()),
+};
+
+door.onEnter = (animal) => console.log(`${animal.name} arrived`);
+door.onEnter({ name: "Tom" });
+```
+
+```text
+Tom arrived
+```
+
+With `onEnter(animal: Animal): void` the directive would be unused, and `tsc` would report TS2578.
+
+</Solution>
+
+</Exercise>
+
+<Exercise title="Sort dogs with an animal comparator">
+
+Declare `type Compare<T> = (a: T, b: T) => number` and a `Compare<Animal>` that orders by name. Use it to sort an array of two dogs, `Rex` and `Ace`, and print their names. Expected output: `[ 'Ace', 'Rex' ]`.
+
+<Solution>
+
+```ts title="ex_va_sort.ts"
+type Animal = { name: string };
+type Dog = Animal & { bark(): string };
+type Compare<T> = (a: T, b: T) => number;
+
+const byName: Compare<Animal> = (a, b) => a.name.localeCompare(b.name);
+
+const dogs: Dog[] = [
+  { name: "Rex", bark: () => "woof" },
+  { name: "Ace", bark: () => "yap" },
+];
+
+dogs.sort(byName);
+console.log(dogs.map((dog) => dog.name));
+```
+
+```text
+[ 'Ace', 'Rex' ]
+```
+
+`sort` wants a `Compare<Dog>`. A comparator of animals fits by contravariance.
+
+</Solution>
+
+</Exercise>
+
+<Exercise title="A shelf you can read and write">
+
+`interface Shelf<T> { take(): T; put(value: T): void }` uses method syntax, so a `Shelf<Dog>` can be assigned to a `Shelf<Animal>`, through which anyone could put a cat. Change the declaration so that assignment is an error, show it with `// @ts-expect-error`, and show that a read-only view `{ take(): Animal }` is still accepted. Expected output: `Rex Rex`.
+
+<Solution>
+
+```ts title="ex_va_boxes.ts"
+type Animal = { name: string };
+type Dog = Animal & { bark(): string };
+
+interface Shelf<T> {
+  take: () => T;
+  put: (value: T) => void;
+}
+
+function shelfOf<T>(first: T): Shelf<T> {
+  let item = first;
+  return { take: () => item, put: (value) => (item = value) };
+}
+
+const dogShelf = shelfOf<Dog>({ name: "Rex", bark: () => "woof" });
+// @ts-expect-error a Shelf<Animal> would let anyone put a cat in
+const animalShelf: Shelf<Animal> = dogShelf;
+
+const reader: { take(): Animal } = dogShelf;
+console.log(reader.take().name, animalShelf.take().name);
+```
+
+```text
+Rex Rex
+```
+
+With both members written as properties, `T` is read by `take` and written by `put`, so `Shelf` is **invariant**: only a `Shelf<Dog>` fits a `Shelf<Dog>`.
+
+</Solution>
+
+</Exercise>
+
+## Summary
+
+- Covariant: follows the subtype direction; safe for values you only read.
+- Contravariant: flips it; function parameters under `strictFunctionTypes`.
+- Mutable arrays and method-syntax parameters are checked loosely. Use `readonly` arrays and property-syntax callbacks.
+- `out T`, `in T` and `in out T` state variance and are checked, but they do not change structural checks. Write them rarely.
+
+Next: branded types, which make two types with the same shape incompatible on purpose.
