@@ -1,0 +1,322 @@
+---
+language: typescript
+level: advanced
+module: Classes, decorators and resources
+order: 9
+title: Legacy experimental decorators
+description: Read the experimentalDecorators style found in older framework code, see what emitDecoratorMetadata adds, and port a legacy decorator to the standard form.
+minVersion: "5.0"
+objectives:
+  - Recognise a project that uses `experimentalDecorators`
+  - Read legacy method, class and parameter decorators
+  - Explain what `emitDecoratorMetadata` emits and what reads it
+  - Port a legacy decorator to a standard one
+estimatedMinutes: 35
+fundamentals: []
+---
+
+Before TypeScript 5.0, the only decorators TypeScript had were an early design, enabled with the `experimentalDecorators` option. Frameworks such as Angular and NestJS were built on them, so you will read them for years. This lesson teaches you to read them and move away from them, not to start new code with them. The examples are compiled with `tsc` and run, like those of [the decorators lesson](../decorators/).
+
+## Recognising legacy mode
+
+The switch is in `tsconfig.json`. This folder's configuration adds two options to the usual ones:
+
+```json title="tsconfig.json"
+{
+  "compilerOptions": {
+    "target": "es2025",
+    "module": "nodenext",
+    "rewriteRelativeImportExtensions": true,
+    "strict": true,
+    "types": ["node"],
+    "experimentalDecorators": true,
+    "emitDecoratorMetadata": true,
+    "outDir": "dist"
+  }
+}
+```
+
+Before TypeScript 6.0, write `es2022` for the target, as the decorators lesson explains. With `experimentalDecorators` on, **every** decorator in the project is treated as legacy. The two kinds cannot be mixed in one compilation, which is why the signature of a decorator function tells you which world you are in.
+
+## A legacy method decorator
+
+A legacy method decorator receives the class prototype, the member name and the member's **property descriptor**, and changes the descriptor in place:
+
+```ts title="lg_logged.ts"
+function logged(
+  _target: object,
+  key: string,
+  descriptor: PropertyDescriptor,
+): void {
+  const original = descriptor.value as (...args: unknown[]) => unknown;
+  descriptor.value = function (this: unknown, ...args: unknown[]) {
+    console.log(`${key}(${args.join(", ")})`);
+    return original.apply(this, args);
+  };
+}
+```
+
+`PropertyDescriptor` types `value` as `any`, so nothing connects the wrapper's signature to the method's. That looseness is typical of legacy decorators.
+
+```ts title="lg_logged.ts (continued)"
+class Cart {
+  total = 0;
+
+  @logged
+  add(price: number): number {
+    this.total += price;
+    return this.total;
+  }
+}
+
+const cart = new Cart();
+cart.add(5);
+console.log(cart.add(7));
+```
+
+The behaviour matches the standard `@logged` from the decorators lesson.
+
+```bash frame="terminal"
+npx tsc
+node dist/lg_logged.js
+```
+
+```text
+add(5)
+add(7)
+12
+```
+
+## How the two kinds differ
+
+| | Legacy (`experimentalDecorators`) | Standard (TypeScript 5.0 and later) |
+|---|---|---|
+| Method decorator arguments | prototype, name, descriptor | method, context object |
+| Typing | loose (`any` in the descriptor) | context types per member kind |
+| Field decorators | get no initial value; usually define an accessor on the prototype | return an initialiser function |
+| Parameter decorators | yes | no |
+| Type metadata | `emitDecoratorMetadata` plus a reflection library | `context.metadata`, no types emitted |
+| Status | TypeScript-only | follows the TC39 proposal |
+
+## Parameter decorators
+
+Dependency-injection frameworks put decorators on constructor parameters. Only legacy mode allows that. A parameter decorator receives the target, the member name and the parameter's index, and can only record information:
+
+```ts title="lg_inject.ts"
+const wiring: string[] = [];
+
+function inject(token: string) {
+  return function (_target: object, _key: unknown, index: number): void {
+    wiring.push(`parameter ${index} <- ${token}`);
+  };
+}
+
+class Store {
+  url: string;
+  constructor(@inject("DB_URL") url: string, @inject("POOL") size: number) {
+    this.url = `${url}?pool=${size}`;
+  }
+}
+
+console.log(wiring);
+console.log(new Store("db://local", 4).url);
+```
+
+Parameter decorators are applied from the last parameter to the first.
+
+```bash frame="terminal"
+node dist/lg_inject.js
+```
+
+```text
+[ 'parameter 1 <- POOL', 'parameter 0 <- DB_URL' ]
+db://local?pool=4
+```
+
+## What emitDecoratorMetadata adds
+
+A framework that injects a `Store` needs to know the constructor's parameter types at run time, but types are erased. `emitDecoratorMetadata` makes `tsc` write some of them into the output, next to each decorated declaration:
+
+```bash frame="terminal"
+grep -o '__metadata("design:[a-z]*", [^)]*)' dist/lg_inject.js
+```
+
+```text
+__metadata("design:paramtypes", [String, Number])
+```
+
+The emitted types are runtime values: `string` becomes `String`, a class becomes the class, an array becomes `Array`, and an interface or a mixed union such as `string | number` becomes `Object`. `__metadata` passes them to `Reflect.metadata`, which plain JavaScript does not have; a library such as `reflect-metadata` adds it, and the framework reads the values back. Without the library, the call does nothing.
+
+This feature depends on types, so a tool that compiles one file at a time without the type checker cannot produce it; esbuild, for example, does not support the option ([esbuild TypeScript caveats](https://esbuild.github.io/content-types/#typescript-caveats)). That is one more reason legacy decorators tie a project to `tsc`.
+
+## Moving to the standard form
+
+For a library you control, port each decorator: take the method instead of a descriptor, return the replacement instead of mutating, and type it with the context types. Then remove `experimentalDecorators` once every decorator in the project is ported. For framework code, follow the framework's own migration guide; its decorators must be rewritten by the framework, not by you.
+
+## Common pitfalls
+
+- **Copying a decorator between projects.** A legacy decorator in a standard project, or the reverse, fails with TS1241 or TS1270, errors about the decorator's call signature.
+- **Assuming `design:type` is precise.** Interfaces and mixed unions become `Object`, and `string[]` is just `Array`.
+- **Turning on `emitDecoratorMetadata` without a reader.** It adds code to the output and does nothing unless something calls `Reflect.getMetadata`.
+
+## Exercises
+
+<Exercise title="Port a memo decorator">
+
+Port this legacy `@memo` to a standard method decorator that caches results by argument, and put it in the standard decorators folder. Expected output for both versions: `computing square(4)`, then `16 16`.
+
+```ts title="lg_memo.ts"
+function memo(_target: object, key: string, descriptor: PropertyDescriptor) {
+  const original = descriptor.value as (n: number) => number;
+  const cache = new Map<number, number>();
+  descriptor.value = function (this: unknown, n: number): number {
+    if (!cache.has(n)) {
+      console.log(`computing ${key}(${n})`);
+      cache.set(n, original.call(this, n));
+    }
+    return cache.get(n)!;
+  };
+}
+```
+
+It decorates a small class:
+
+```ts title="lg_memo.ts (continued)"
+class Maths {
+  @memo
+  square(n: number): number {
+    return n * n;
+  }
+}
+
+const maths = new Maths();
+console.log(maths.square(4), maths.square(4));
+```
+
+<Solution>
+
+```ts title="ex_de_memo.ts"
+function memo<This>(
+  method: (this: This, n: number) => number,
+  context: ClassMethodDecoratorContext<This>,
+) {
+  const cache = new Map<number, number>();
+  return function (this: This, n: number): number {
+    if (!cache.has(n)) {
+      console.log(`computing ${String(context.name)}(${n})`);
+      cache.set(n, method.call(this, n));
+    }
+    return cache.get(n)!;
+  };
+}
+```
+
+The class is unchanged:
+
+```ts title="ex_de_memo.ts (continued)"
+class Maths {
+  @memo
+  square(n: number): number {
+    return n * n;
+  }
+}
+
+const maths = new Maths();
+console.log(maths.square(4), maths.square(4));
+```
+
+```text
+computing square(4)
+16 16
+```
+
+The typed `method` parameter now rejects the decorator on a method that does not take and return a `number`.
+
+</Solution>
+
+</Exercise>
+
+<Exercise title="A frozen method">
+
+In legacy mode, write `@frozen`, which makes a method's descriptor non-writable. Try to assign a new function to `cart.total` inside `try`, print the error, then call the original. Expected output: `TypeError: Cannot assign to read only property 'total' of object '#<Cart>'`, then `42`.
+
+<Solution>
+
+```ts title="ex_lg_frozen.ts"
+function frozen(
+  _target: object,
+  _key: string,
+  descriptor: PropertyDescriptor,
+): void {
+  descriptor.writable = false;
+}
+
+class Cart {
+  @frozen
+  total(): number {
+    return 42;
+  }
+}
+```
+
+Modules run in strict mode, so the failed assignment throws instead of being ignored.
+
+```ts title="ex_lg_frozen.ts (continued)"
+const cart = new Cart();
+try {
+  cart.total = () => 0;
+} catch (error) {
+  console.log(String(error));
+}
+console.log(cart.total());
+```
+
+```text
+TypeError: Cannot assign to read only property 'total' of object '#<Cart>'
+42
+```
+
+</Solution>
+
+</Exercise>
+
+<Exercise title="A sealed class">
+
+In legacy mode, a class decorator receives the constructor. Write `@sealed`, which seals the constructor and its prototype with `Object.seal`, apply it to a `Settings` class with a `theme` field, and print whether both are sealed and the theme of a new instance. Expected output: `true true`, then `dark`.
+
+<Solution>
+
+```ts title="ex_lg_sealed.ts"
+function sealed(constructor: Function): void {
+  Object.seal(constructor);
+  Object.seal(constructor.prototype);
+}
+
+@sealed
+class Settings {
+  theme = "dark";
+}
+
+console.log(Object.isSealed(Settings), Object.isSealed(Settings.prototype));
+console.log(new Settings().theme);
+```
+
+```text
+true true
+dark
+```
+
+Instances are not sealed: `theme` is created on each instance by the constructor.
+
+</Solution>
+
+</Exercise>
+
+## Summary
+
+- `experimentalDecorators` switches every decorator in the project to the legacy design.
+- Legacy method decorators mutate a property descriptor and are loosely typed.
+- Only legacy mode has parameter decorators; `emitDecoratorMetadata` emits runtime type hints that a reflection library reads.
+- Port your own decorators to the standard form, then drop the flag.
+
+Next: `using` declarations and the `Disposable` types.

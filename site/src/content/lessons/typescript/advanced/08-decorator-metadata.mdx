@@ -1,0 +1,325 @@
+---
+language: typescript
+level: advanced
+module: Classes, decorators and resources
+order: 8
+title: Decorator metadata
+description: Record facts about class members with context.metadata, read them back through Symbol.metadata, and build a small validation library on top.
+minVersion: "5.2"
+objectives:
+  - Write to `context.metadata` from a decorator and read it with `Symbol.metadata`
+  - Configure `lib` and a polyfill so metadata works on Node
+  - Build a validation library driven by decorator metadata
+  - Handle metadata in subclasses without changing the parent's
+estimatedMinutes: 40
+fundamentals: []
+---
+
+The decorators in the [previous lesson](../decorators/) changed members directly. Often a decorator should only **record** something, such as "this field is required", for other code to act on later. Decorator **metadata** is a shared object per class where decorators write those records. TypeScript has supported it since 5.2. As with all decorator code, these examples are compiled with `tsc` and the output is run.
+
+## Setting it up
+
+Two things are needed beyond the previous lesson's setup.
+
+First, the types. `Symbol.metadata` is declared in the `esnext.decorators` library, so add it to `lib`:
+
+```json title="tsconfig.json"
+{
+  "compilerOptions": {
+    "target": "es2025",
+    "lib": ["es2025", "esnext.decorators"],
+    "module": "nodenext",
+    "rewriteRelativeImportExtensions": true,
+    "strict": true,
+    "types": ["node"],
+    "outDir": "dist"
+  }
+}
+```
+
+Before TypeScript 6.0, use `es2022` in both `target` and `lib`.
+
+Second, the symbol itself. The compiled code creates a metadata object only if `Symbol.metadata` exists when the class is defined, and Node 26 does not have it yet. Without it, `context.metadata` is `undefined` and the first write throws `TypeError: Cannot set properties of undefined`. A two-line polyfill creates the symbol:
+
+```ts title="dm_polyfill.ts"
+const symbols = Symbol as { metadata?: symbol };
+symbols.metadata ??= Symbol("Symbol.metadata");
+```
+
+The cast is needed because the library declares `Symbol.metadata` read-only. Import this file first in every module that declares decorated classes, so it runs before them.
+
+## Writing and reading metadata
+
+Each decorator's context has a `metadata` property, the same object for every decorator on one class. After the class is defined, that object is available as `TheClass[Symbol.metadata]`:
+
+```ts title="dm_basic.ts"
+import "./dm_polyfill.ts";
+
+function label(text: string) {
+  return function (_value: undefined, context: ClassFieldDecoratorContext) {
+    context.metadata[context.name] = text;
+  };
+}
+
+class Product {
+  @label("Product name") name = "";
+  @label("Price in cents") price = 0;
+}
+
+console.log(Product[Symbol.metadata]);
+```
+
+`context.metadata` is typed `DecoratorMetadataObject`, a record from property keys to `unknown`. The object has no prototype, which is why Node prints `[Object: null prototype]`.
+
+```bash frame="terminal"
+npx tsc
+node dist/dm_basic.js
+```
+
+```text
+[Object: null prototype] {
+  name: 'Product name',
+  price: 'Price in cents'
+}
+```
+
+Notice that the decorators never touched the fields. Nothing about `Product` instances changed.
+
+## A validation library
+
+Metadata separates *declaring* rules from *running* them. The rules module stores one list of checks per field under a `rules` key:
+
+```ts title="dm_rules.ts"
+import "./dm_polyfill.ts";
+
+export type Rule = (value: unknown) => string | null;
+export type Rules = Record<string | symbol, Rule[]>;
+
+function rule(check: Rule) {
+  return function (_value: undefined, context: ClassFieldDecoratorContext) {
+    const rules = (context.metadata.rules ??= {}) as Rules;
+    (rules[context.name] ??= []).push(check);
+  };
+}
+
+export const required = rule((v) => (v === "" ? "is required" : null));
+
+export function minLength(n: number) {
+  return rule((v) =>
+    typeof v === "string" && v.length < n ? `needs ${n} characters` : null,
+  );
+}
+```
+
+`rule` turns a check into a field decorator. Because metadata values are `unknown`, reading `rules` back needs an assertion; keeping that in one module keeps it honest. A [type guard](../../intermediate/type-predicates/) would be stricter if other code could write to the same key.
+
+The validator finds the class through `target.constructor`, reads its metadata, and runs each check against the current field value:
+
+```ts title="dm_validate.ts"
+import "./dm_polyfill.ts";
+import type { Rules } from "./dm_rules.ts";
+
+export function validate(target: object): string[] {
+  const metadata = target.constructor[Symbol.metadata];
+  const rules = (metadata?.rules ?? {}) as Rules;
+  const errors: string[] = [];
+  for (const [field, checks] of Object.entries(rules)) {
+    const value: unknown = Reflect.get(target, field);
+    for (const check of checks) {
+      const problem = check(value);
+      if (problem) errors.push(`${field} ${problem}`);
+    }
+  }
+  return errors;
+}
+```
+
+`Symbol.metadata` on a constructor is typed `DecoratorMetadata | null`, hence `?.`.
+
+```ts title="dm_signup.ts"
+import { minLength, required } from "./dm_rules.ts";
+import { validate } from "./dm_validate.ts";
+
+class Signup {
+  @required @minLength(3) user = "";
+  @minLength(8) password = "secret";
+}
+
+const form = new Signup();
+console.log(validate(form));
+
+form.user = "ada";
+form.password = "correct horse";
+console.log(validate(form));
+```
+
+Validation runs on demand, so the same rules check the object before and after the user fixes it.
+
+```bash frame="terminal"
+node dist/dm_signup.js
+```
+
+```text
+[
+  'user needs 3 characters',
+  'user is required',
+  'password needs 8 characters'
+]
+[]
+```
+
+The order of the first two messages is worth a look. Decorators on one member are applied from the closest to the member outward, so `@minLength(3)` was applied before `@required`, and its check comes first.
+
+## Metadata and subclasses
+
+A subclass gets its own metadata object, whose prototype is the parent's. Reading a key you have not written in the subclass finds the parent's value. That makes inherited rules visible, and it also means `context.metadata.rules ??= {}` in a subclass finds the **parent's** `rules` object and pushes into it. Rules declared on the subclass would leak into the parent. The third exercise fixes this with `Object.hasOwn`.
+
+## Common pitfalls
+
+- **Forgetting the polyfill.** On Node 26 metadata silently does not exist, and writes throw. Check `Symbol.metadata` once at start-up.
+- **Forgetting the `lib` entry.** Without `esnext.decorators`, `Symbol.metadata` is error TS2550 and `context.metadata` is typed as possibly `undefined`.
+- **Mutating inherited metadata.** Copy before you write, as in the last exercise.
+- **Treating metadata as validated.** Values are `unknown`; narrow or assert in one place.
+
+## Exercises
+
+Each solution imports `./dm_polyfill.ts` and runs as `node dist/<name>.js` after `npx tsc`.
+
+<Exercise title="Describe an object">
+
+Using a `@label(text)` field decorator, write `describe(target: object): string[]` that returns one `Label: value` line per labelled field, read from metadata. Label `title` and `pages` on a `Book`. Expected output: `Title: Dune`, then `Pages: 412`.
+
+<Solution>
+
+```ts title="ex_dm_describe.ts"
+import "./dm_polyfill.ts";
+
+function label(text: string) {
+  return function (_value: undefined, context: ClassFieldDecoratorContext) {
+    context.metadata[context.name] = text;
+  };
+}
+
+function describe(target: object): string[] {
+  const labels = target.constructor[Symbol.metadata] ?? {};
+  return Object.entries(labels).map(
+    ([field, text]) => `${String(text)}: ${String(Reflect.get(target, field))}`,
+  );
+}
+```
+
+The class:
+
+```ts title="ex_dm_describe.ts (continued)"
+class Book {
+  @label("Title") title = "Dune";
+  @label("Pages") pages = 412;
+}
+
+console.log(describe(new Book()).join("\n"));
+```
+
+```text
+Title: Dune
+Pages: 412
+```
+
+</Solution>
+
+</Exercise>
+
+<Exercise title="Hidden fields">
+
+Write a `@hidden` field decorator that records field names in a `hidden` list, and `toPublicJson(target)` that serialises an object without those fields. Hide `passwordHash` and `apiKey` on an `Account` with `user` and `plan`. Expected output: `{"user":"ada","plan":"pro"}`.
+
+<Solution>
+
+```ts title="ex_dm_hidden.ts"
+import "./dm_polyfill.ts";
+
+function hidden(_value: undefined, context: ClassFieldDecoratorContext) {
+  const names = (context.metadata.hidden ??= []) as (string | symbol)[];
+  names.push(context.name);
+}
+
+function toPublicJson(target: object): string {
+  const metadata = target.constructor[Symbol.metadata];
+  const names = (metadata?.hidden ?? []) as (string | symbol)[];
+  const entries = Object.entries(target).filter(([k]) => !names.includes(k));
+  return JSON.stringify(Object.fromEntries(entries));
+}
+```
+
+The class:
+
+```ts title="ex_dm_hidden.ts (continued)"
+class Account {
+  user = "ada";
+  @hidden passwordHash = "x9f2";
+  @hidden apiKey = "k-123";
+  plan = "pro";
+}
+
+console.log(toPublicJson(new Account()));
+```
+
+```text
+{"user":"ada","plan":"pro"}
+```
+
+</Solution>
+
+</Exercise>
+
+<Exercise title="Hidden fields in a subclass">
+
+With the `@hidden` decorator from the previous exercise, an `Admin` subclass that hides `recoveryCode` also adds it to `User`'s list. Fix the decorator so each class has its own list, copied from the parent's the first time. Expected output: `[ 'passwordHash' ] [ 'passwordHash', 'recoveryCode' ]`.
+
+<Solution>
+
+```ts title="ex_dm_inherit.ts"
+import "./dm_polyfill.ts";
+
+function hidden(_value: undefined, context: ClassFieldDecoratorContext) {
+  const meta = context.metadata;
+  const inherited = (meta.hidden ?? []) as (string | symbol)[];
+  const own = Object.hasOwn(meta, "hidden") ? inherited : [...inherited];
+  own.push(context.name);
+  meta.hidden = own;
+}
+
+const hiddenOf = (cls: Function) => cls[Symbol.metadata]?.hidden;
+```
+
+`Object.hasOwn` tells a list this class already owns from one found on the parent's metadata.
+
+```ts title="ex_dm_inherit.ts (continued)"
+class User {
+  @hidden passwordHash = "";
+}
+
+class Admin extends User {
+  @hidden recoveryCode = "";
+}
+
+console.log(hiddenOf(User), hiddenOf(Admin));
+```
+
+```text
+[ 'passwordHash' ] [ 'passwordHash', 'recoveryCode' ]
+```
+
+With the earlier decorator, both lists would print `[ 'passwordHash', 'recoveryCode' ]`.
+
+</Solution>
+
+</Exercise>
+
+## Summary
+
+- `context.metadata` is one object per class, shared by all its decorators; read it as `TheClass[Symbol.metadata]`.
+- Add `esnext.decorators` to `lib` for the types, and polyfill `Symbol.metadata` on Node.
+- Metadata lets decorators declare rules that ordinary functions run later.
+- A subclass's metadata inherits from the parent's; copy before writing.
+
+Next: the older, experimental decorators that many frameworks still use.

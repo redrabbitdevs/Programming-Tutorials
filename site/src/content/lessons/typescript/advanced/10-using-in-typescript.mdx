@@ -1,0 +1,385 @@
+---
+language: typescript
+level: advanced
+module: Classes, decorators and resources
+order: 10
+title: using and Disposable types
+description: Type resources for using and await using with Disposable and AsyncDisposable, collect several with DisposableStack, and read the errors the compiler and runtime report.
+minVersion: "5.2"
+objectives:
+  - Configure `lib` or `target` so the disposal types exist
+  - Implement `Disposable` and `AsyncDisposable` in classes and plain objects
+  - Use `DisposableStack` to manage a group of resources
+  - Read a `SuppressedError` when cleanup also fails
+estimatedMinutes: 40
+fundamentals: []
+---
+
+[`using` declarations](../../../javascript/advanced/using-declarations/) tie a resource to a block: when the block ends, for any reason, the resource's dispose method runs. The JavaScript lesson covers the behaviour. This lesson covers the types, which TypeScript has supported since 5.2.
+
+Unlike decorators, `using` is erasable: Node strips the types and runs the rest. It needs **Node 24 or later**; Node 22 cannot parse `using` and stops with `SyntaxError: Unexpected identifier`.
+
+## The types, and where they come from
+
+Something you can `using` must be a `Disposable`, an object with a `[Symbol.dispose]()` method. A class says so with `implements`:
+
+```ts title="us_lock.ts"
+class Guard implements Disposable {
+  #name: string;
+
+  constructor(name: string) {
+    this.#name = name;
+    console.log(`lock ${name}`);
+  }
+
+  [Symbol.dispose](): void {
+    console.log(`unlock ${this.#name}`);
+  }
+}
+
+function transfer(): void {
+  using from = new Guard("from");
+  using to = new Guard("to");
+  console.log("moving money");
+}
+
+transfer();
+```
+
+Resources are disposed in reverse order of declaration, when `transfer` returns.
+
+```bash frame="terminal"
+node us_lock.ts
+```
+
+```text
+lock from
+lock to
+moving money
+unlock to
+unlock from
+```
+
+The types live in the `esnext.disposable` library, which the default target does not include. Type-check the same file with only defaults and the names are missing:
+
+```bash frame="terminal"
+npx tsc --noEmit --ignoreConfig --pretty false us_lock.ts
+```
+
+```text
+error TS2318: Cannot find global type 'Disposable'.
+us_lock.ts(1,24): error TS2304: Cannot find name 'Disposable'.
+us_lock.ts(9,11): error TS2550: Property 'dispose' does not exist on type 'SymbolConstructor'. Do you need to change your target library? Try changing the 'lib' compiler option to 'esnext' or later.
+```
+
+Add `"lib": ["esnext"]` to `tsconfig.json`, as in [target and lib](../../intermediate/target-and-lib/), or set `"target": "esnext"`, which implies it. The proposal reached Stage 4 in 2026, so a future yearly library will include these types too.
+
+## What using accepts
+
+The compiler checks the initialiser. A value with a `close` method is not a `Disposable`:
+
+```ts title="us_bad.ts"
+const file = {
+  close(): void {
+    console.log("closed");
+  },
+};
+
+{
+  using handle = file;
+  console.log("reading");
+}
+```
+
+At run time this fails with `TypeError: Symbol(Symbol.dispose) is not a function`. The compiler catches it first:
+
+```bash frame="terminal"
+npx tsc --noEmit --ignoreConfig --pretty false --target esnext us_bad.ts
+```
+
+```text
+us_bad.ts(8,18): error TS2741: Property '[Symbol.dispose]' is missing in type '{ close(): void; }' but required in type 'Disposable'.
+```
+
+`null` and `undefined` are also accepted, and are skipped at the end of the block, so `using x = maybeOpen()` works when `maybeOpen` returns `Disposable | undefined`.
+
+## Async resources
+
+`await using` disposes with `[Symbol.asyncDispose]()`, which returns a promise. The type is `AsyncDisposable`. A plain object works as well as a class, so a factory function can return one:
+
+```ts title="us_tempdir.ts"
+import { mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+type TempDir = AsyncDisposable & { path: string };
+
+async function tempDir(prefix: string): Promise<TempDir> {
+  const path = await mkdtemp(join(tmpdir(), prefix));
+  return {
+    path,
+    async [Symbol.asyncDispose]() {
+      await rm(path, { recursive: true, force: true });
+      console.log("temp dir removed");
+    },
+  };
+}
+```
+
+`AsyncDisposable & { path: string }` combines the protocol with the data the caller needs. The function using it:
+
+```ts title="us_tempdir.ts (continued)"
+async function report(): Promise<string[]> {
+  await using dir = await tempDir("report-");
+  await writeFile(join(dir.path, "a.txt"), "first");
+  await writeFile(join(dir.path, "b.txt"), "second");
+  return (await readdir(dir.path)).sort();
+}
+
+console.log(await report());
+```
+
+Note the order in the output: the directory is removed when `report` returns, before its result is printed.
+
+```bash frame="terminal"
+node us_tempdir.ts
+```
+
+```text
+temp dir removed
+[ 'a.txt', 'b.txt' ]
+```
+
+Node also offers `fsPromises.mkdtempDisposable` <Since v="" label="Node 24.4" />, which returns such an object for you, as the JavaScript lesson shows.
+
+## A group of resources: DisposableStack
+
+A function that opens several resources must close the ones already open if a later one fails. `DisposableStack` collects them. `use` adds a `Disposable` and returns it with its type unchanged, `defer` adds a callback, and `move` hands everything to a new stack, so the old one disposes nothing:
+
+```ts title="us_stack.ts"
+function open(name: string): Disposable {
+  console.log(`open ${name}`);
+  return { [Symbol.dispose]: () => console.log(`close ${name}`) };
+}
+
+function openAll(names: string[]): DisposableStack {
+  using stack = new DisposableStack();
+  for (const name of names) {
+    if (name === "") throw new Error("empty name");
+    stack.use(open(name));
+  }
+  return stack.move();
+}
+```
+
+If the loop throws, `stack` is disposed at the end of `openAll` and closes what was opened. If it succeeds, `move()` passes the resources to the caller, who disposes the returned stack with `using`:
+
+```ts title="us_stack.ts (continued)"
+{
+  using files = openAll(["a.txt", "b.txt"]);
+  console.log("working with both");
+}
+
+try {
+  openAll(["c.txt", ""]);
+} catch (error) {
+  console.log(String(error));
+}
+```
+
+`AsyncDisposableStack` is the same for async resources.
+
+```bash frame="terminal"
+node us_stack.ts
+```
+
+```text
+open a.txt
+open b.txt
+working with both
+close b.txt
+close a.txt
+open c.txt
+close c.txt
+Error: empty name
+```
+
+## When cleanup fails too
+
+If the block throws and a dispose method then throws as well, neither error is lost. The runtime throws a `SuppressedError` whose `error` is the cleanup error and whose `suppressed` is the original one. Both properties are typed `any`, so narrow or assert before use:
+
+```ts title="us_suppressed.ts"
+const flaky: Disposable = {
+  [Symbol.dispose]() {
+    throw new Error("cleanup failed");
+  },
+};
+
+try {
+  using resource = flaky;
+  throw new Error("work failed");
+} catch (error) {
+  if (error instanceof SuppressedError) {
+    const cleanup = error.error as Error;
+    const work = error.suppressed as Error;
+    console.log(cleanup.message, "|", work.message);
+  }
+}
+```
+
+The names are easy to swap: `suppressed` is the error that happened first.
+
+```bash frame="terminal"
+node us_suppressed.ts
+```
+
+```text
+cleanup failed | work failed
+```
+
+## Common pitfalls
+
+- **Missing `lib` entry.** TS2318 "Cannot find global type 'Disposable'" means the project's `lib` lacks `esnext.disposable`.
+- **Running on Node 22.** The file does not parse. Use `try...finally` there.
+- **Returning a resource declared with `using`.** It is disposed before the caller gets it. Return `stack.move()` or declare it with `const`.
+- **Trusting `SuppressedError` properties.** They are `any`; check with `instanceof Error` if anything else could be thrown.
+
+## Exercises
+
+All three run with `node`, on Node 24 or later.
+
+<Exercise title="Nested sections">
+
+Write `section(name)` that prints `start <name>` indented by the current depth, increases the depth, and returns a `Disposable` that decreases it and prints `end <name>`. Use it in `build()` for `build`, an inner block for `compile`, and then `bundle`. Expected output: `build` wraps `compile` and `bundle`, each indented one level, `compile` ending before `bundle` starts.
+
+<Solution>
+
+```ts title="ex_us_sections.ts"
+let depth = 0;
+
+function section(name: string): Disposable {
+  console.log(`${"  ".repeat(depth)}start ${name}`);
+  depth += 1;
+  return {
+    [Symbol.dispose]() {
+      depth -= 1;
+      console.log(`${"  ".repeat(depth)}end ${name}`);
+    },
+  };
+}
+```
+
+A name starting with `_` signals that the variable is held only for its disposal.
+
+```ts title="ex_us_sections.ts (continued)"
+function build(): void {
+  using _build = section("build");
+  {
+    using _compile = section("compile");
+  }
+  using _bundle = section("bundle");
+}
+
+build();
+```
+
+```text
+start build
+  start compile
+  end compile
+  start bundle
+  end bundle
+end build
+```
+
+</Solution>
+
+</Exercise>
+
+<Exercise title="Restore a setting">
+
+Write `verboseFor(): DisposableStack` that sets `settings.verbose` to `true` and uses `defer` to restore the previous value. Print the setting inside and after a block that holds the stack with `using`. Expected output: `inside: true`, then `after: false`.
+
+<Solution>
+
+```ts title="ex_us_defer.ts"
+const settings = { verbose: false };
+
+function verboseFor(): DisposableStack {
+  const stack = new DisposableStack();
+  const before = settings.verbose;
+  settings.verbose = true;
+  stack.defer(() => {
+    settings.verbose = before;
+  });
+  return stack;
+}
+
+{
+  using _verbose = verboseFor();
+  console.log("inside:", settings.verbose);
+}
+console.log("after:", settings.verbose);
+```
+
+```text
+inside: true
+after: false
+```
+
+The stack is created with `const`, not `using`, because it must outlive the function.
+
+</Solution>
+
+</Exercise>
+
+<Exercise title="A typed connection">
+
+Declare `type Connection = AsyncDisposable & { query(sql: string): Promise<string> }`. Write `connect(url)` that prints `connect <url>` and returns a connection whose disposal prints `disconnect <url>`. Use it with `await using` in `countUsers()` and print the query result. Expected output: `connect db://local`, `disconnect db://local`, `rows for select count(*) from users`.
+
+<Solution>
+
+```ts title="ex_us_connection.ts"
+type Connection = AsyncDisposable & {
+  query(sql: string): Promise<string>;
+};
+
+async function connect(url: string): Promise<Connection> {
+  console.log(`connect ${url}`);
+  return {
+    query: async (sql) => `rows for ${sql}`,
+    async [Symbol.asyncDispose]() {
+      console.log(`disconnect ${url}`);
+    },
+  };
+}
+
+async function countUsers(): Promise<string> {
+  await using db = await connect("db://local");
+  return await db.query("select count(*) from users");
+}
+
+console.log(await countUsers());
+```
+
+```text
+connect db://local
+disconnect db://local
+rows for select count(*) from users
+```
+
+Write `return await` here. A plain `return` of the promise leaves the block at once, so the connection would be disposed while the query might still be running.
+
+</Solution>
+
+</Exercise>
+
+## Summary
+
+- `using` needs a `Disposable` (or `null`/`undefined`); `await using` also accepts `AsyncDisposable`.
+- The types come from `lib: ["esnext"]` or `target: "esnext"`; the default target lacks them.
+- `DisposableStack` groups resources; `use` keeps their types, `move` hands them on.
+- A failing cleanup produces a `SuppressedError` with `any`-typed `error` and `suppressed`.
+- The code is erasable and runs on Node 24 and later.
+
+Next: mixins and other ways to type reusable class behaviour.
