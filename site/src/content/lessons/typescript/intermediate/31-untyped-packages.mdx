@@ -1,0 +1,215 @@
+---
+language: typescript
+level: intermediate
+module: TypeScript and JavaScript together
+order: 31
+title: Packages without types
+description: Use any npm package safely with @types packages, the types array and your own declare module shim.
+minVersion: "5.0"
+objectives:
+  - Find types in a package or in DefinitelyTyped
+  - Write a `declare module` declaration for an untyped package
+  - Weigh what `skipLibCheck` hides
+estimatedMinutes: 30
+fundamentals: []
+---
+
+A package can carry its own `.d.ts` files, have them in a separate `@types/` package, or have none. TypeScript needs one of the three.
+
+## The error
+
+The `ms` package converts `"2h"` into milliseconds and ships no types:
+
+```bash frame="terminal"
+npm install ms@2.1.3
+```
+
+```ts title="m.ts"
+import ms from "ms";
+
+console.log(ms("2h"));
+```
+
+```bash frame="terminal"
+npx tsc --pretty false
+```
+
+```text
+m.ts(1,16): error TS7016: Could not find a declaration file for module 'ms'. '/home/you/app/node_modules/ms/index.js' implicitly has an 'any' type.
+  Try `npm i --save-dev @types/ms` if it exists or add a new declaration (.d.ts) file containing `declare module 'ms';`
+```
+
+The program itself runs; only the types are missing.
+
+## Option 1: DefinitelyTyped
+
+The community repository DefinitelyTyped publishes declarations as `@types/<name>`. Try it first:
+
+```bash frame="terminal"
+npm install -D @types/ms
+```
+
+The error disappears, and `ms(true)` is now rejected. Match the `@types` major version to the package.
+
+The `types` array in `tsconfig.json` controls only which packages add **global** names, such as `@types/node`. It does not affect an imported `@types/ms`. <Since v="6.0" /> it defaults to `[]`, so [Node projects](../../beginner/types-for-node/) list `"types": ["node"]`.
+
+## Option 2: write the declaration
+
+With no `@types` package, declare what you use in a `.d.ts` file that your project includes:
+
+```ts title="ms-shim.d.ts"
+declare module "ms" {
+  export default function ms(value: string): number;
+}
+```
+
+The compiler now knows one signature. It trusts you: nothing checks that the package really behaves this way. Keep the declaration as small as your use of the package.
+
+There is also a one-line form, `declare module "ms";`, which makes everything from the package `any`. It silences the error and removes all checking, so treat it as temporary.
+
+## A local example
+
+The exercises use a tiny untyped library that lives in the project, `vendor/slug.js`. The [`imports` field](../module-resolution/) gives it the name `#slug`:
+
+```js title="slug.js"
+export default function slug(text) {
+  return text.trim().toLowerCase().replaceAll(/[^a-z0-9]+/g, "-");
+}
+```
+Its declaration goes in `shims.d.ts`:
+
+```ts title="shims.d.ts"
+declare module "#slug" {
+  export default function slug(text: string): string;
+}
+```
+Now the import is typed like any other:
+
+```ts title="ut_slug.ts"
+import slug from "#slug";
+
+console.log(slug("  Hello, TypeScript 7! "));
+```
+```bash frame="terminal"
+node ut_slug.ts
+```
+
+```text
+hello-typescript-7-
+```
+## skipLibCheck
+
+`skipLibCheck` tells the compiler not to check the inside of `.d.ts` files. Take this broken declaration:
+
+```ts title="bad.d.ts"
+declare const broken: Missing;
+```
+
+```text
+bad.d.ts(1,23): error TS2304: Cannot find name 'Missing'.
+```
+
+With `--skipLibCheck` there is no error. That helps when two dependencies' types clash, and `tsc --init` turns it on. It also skips **your own** `.d.ts` files, so a mistake in a shim can pass silently.
+
+## Common pitfalls
+
+- **A shim file outside `include`.** The declaration is never seen.
+- **A top-level `import` in the shim file.** It becomes a module, and `declare module` then augments instead of declaring.
+- **Declaring a default export for a CommonJS package** without checking how it is exported.
+- **Keeping a shim after adding `@types`.** Delete it.
+
+<Exercise title="Declare a named export">
+
+`vendor/roman.js` exports `toRoman(n)`. Declare `#roman` and print 1, 4 and 14. Expected output: `I IV XIV`.
+
+<Solution>
+
+The declaration:
+
+```ts title="shims.d.ts (continued)"
+declare module "#roman" {
+  export function toRoman(n: number): string;
+}
+```
+And its use:
+
+```ts title="ex_ut_roman.ts"
+import { toRoman } from "#roman";
+
+console.log([1, 4, 14].map(toRoman).join(" "));
+```
+
+```text
+I IV XIV
+```
+
+</Solution>
+
+</Exercise>
+
+<Exercise title="Optional parameters">
+
+`vendor/pad.js` exports `pad(value, width, fill = " ")`, where `value` may be a string or a number. Declare it and pad `7` to width 3 with zeros, then `"ab"` to width 4 followed by a bar. Expected output: `007   ab|`.
+
+<Solution>
+
+```ts title="shims.d.ts (continued)"
+declare module "#pad" {
+  export function pad(
+    value: string | number,
+    width: number,
+    fill?: string,
+  ): string;
+}
+```
+Use it:
+
+```ts title="ex_ut_pad.ts"
+import { pad } from "#pad";
+
+console.log(pad(7, 3, "0"), pad("ab", 4) + "|");
+```
+
+```text
+007   ab|
+```
+
+</Solution>
+
+</Exercise>
+
+<Exercise title="Wrap it once">
+
+Write `toSlug(title)` around `slug` that returns a type `Slug` and throws on an empty result, so callers depend on your signature rather than the shim. Use `"Type Operators"`. Expected output: `type-operators`.
+
+<Solution>
+
+```ts title="ex_ut_wrap.ts"
+import slug from "#slug";
+
+type Slug = string & { readonly __slug: true };
+
+function toSlug(title: string): Slug {
+  const result = slug(title);
+  if (result === "" || result === "-") throw new Error("empty slug");
+  return result as Slug;
+}
+
+console.log(toSlug("Type Operators"));
+```
+
+```text
+type-operators
+```
+
+</Solution>
+
+</Exercise>
+
+## Recap
+
+- Look for bundled types, then `@types/`, then write a shim.
+- A shim is a promise you make; keep it small.
+- `skipLibCheck` hides errors in all declaration files.
+
+Next: [typing HTTP and JSON](../typing-http-and-json/).

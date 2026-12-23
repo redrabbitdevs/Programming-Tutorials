@@ -1,0 +1,232 @@
+---
+language: typescript
+level: intermediate
+module: Configuration and tooling
+order: 25
+title: target and lib
+description: Make the types you check against match the runtime you ship to, and see that type declarations do not add features.
+minVersion: "6.0"
+objectives:
+  - Tell what `target` changes and what `lib` changes
+  - Enable the types for `getOrInsert` and `Temporal`
+  - Spot an API that type-checks but is missing at run time
+estimatedMinutes: 30
+fundamentals: []
+---
+
+Two settings answer two questions. `target` asks which JavaScript version the output must be written in. `lib` asks which built-in APIs exist. The examples here need **Node 26**.
+
+## target: the syntax
+
+The default is `es2025` and the lowest value TypeScript 7 accepts is `es2015`. When `tsc` writes JavaScript, it rewrites syntax that is newer than the target.
+
+```ts title="tl_down.ts"
+export function retries(options?: { retries?: number }): number {
+  return options?.retries ?? 3;
+}
+```
+`?.` and `??` arrived in ES2020, so compile for ES2019 to watch them go:
+
+```bash frame="terminal"
+npx tsc --ignoreConfig --target es2019 --outDir out tl_down.ts
+cat out/tl_down.js
+```
+
+```text
+export function retries(options) {
+    var _a;
+    return (_a = options === null || options === void 0 ? void 0 : options.retries) !== null && _a !== void 0 ? _a : 3;
+}
+```
+
+Node's type stripping ignores `target`: it only removes types, so your Node version decides which syntax runs.
+
+## lib: the APIs
+
+`target` also chooses the default `lib`, the set of declaration files that describe built-ins. `Map.prototype.getOrInsert` is newer than ES2025:
+
+```ts title="tl_insert.ts"
+const byTopic = new Map<string, string[]>();
+
+byTopic.getOrInsert("types", []).push("generics");
+byTopic.getOrInsert("types", []).push("unions");
+
+console.log(byTopic);
+export {};
+```
+```bash frame="terminal"
+npx tsc --noEmit --ignoreConfig --pretty false tl_insert.ts
+```
+
+```text
+tl_insert.ts(3,9): error TS2550: Property 'getOrInsert' does not exist on type 'Map<string, string[]>'. Do you need to change your target library? Try changing the 'lib' compiler option to 'esnext' or later.
+tl_insert.ts(4,9): error TS2550: Property 'getOrInsert' does not exist on type 'Map<string, string[]>'. Do you need to change your target library? Try changing the 'lib' compiler option to 'esnext' or later.
+```
+The message names the fix. With `--lib esnext` (or `target: esnext`, which the course config uses) it type-checks, and Node 26 runs it:
+
+```bash frame="terminal"
+node tl_insert.ts
+```
+
+```text
+Map(1) { 'types' => [ 'generics', 'unions' ] }
+```
+`Temporal` types came with TypeScript 6.0 and follow the same rule ([Temporal](../../../javascript/intermediate/temporal/)):
+
+```ts title="tl_temporal.ts"
+const start = Temporal.PlainDate.from("2026-03-23");
+const next = start.add({ days: 30 });
+
+console.log(next.toString());
+export {};
+```
+```bash frame="terminal"
+node tl_temporal.ts
+```
+
+```text
+2026-04-22
+```
+## Types are not polyfills
+
+`lib` only tells the compiler what to believe. It adds no code. Node 24 has neither feature, yet `tsc` with `target: esnext` accepts the program above:
+
+```bash frame="terminal"
+node --version
+node tl_insert.ts
+```
+
+```text
+v24.21.0
+byTopic.getOrInsert("types", []).push("generics");
+        ^
+TypeError: byTopic.getOrInsert is not a function
+```
+
+The output is trimmed to the error itself. Set `lib` to what your oldest runtime supports, or check before you call:
+
+```ts title="tl_detect.ts"
+const hasTemporal = typeof Temporal !== "undefined";
+const map = new Map<string, number>();
+const hasGetOrInsert = typeof map.getOrInsert === "function";
+
+console.log({ hasTemporal, hasGetOrInsert });
+export {};
+```
+```bash frame="terminal"
+node tl_detect.ts
+```
+
+```text
+{ hasTemporal: true, hasGetOrInsert: true }
+```
+## Browser and server
+
+The default `lib` includes `dom`, so a Node program that mentions `document` type-checks and then crashes. Listing `lib` **replaces** the default:
+
+```ts title="page.ts"
+document.title = "Report";
+```
+
+```bash frame="terminal"
+npx tsc --noEmit --ignoreConfig --pretty false --lib esnext page.ts
+```
+
+```text
+page.ts(1,1): error TS2584: Cannot find name 'document'. Do you need to change your target library? Try changing the 'lib' compiler option to include 'dom'.
+```
+
+For a Node project, `"lib": ["esnext"]` or an edition such as `["es2025"]`, together with `"types": ["node"]`, is a tight description of the platform.
+
+## Common pitfalls
+
+- **Raising `lib` to silence an error** without checking the runtime.
+- **Expecting `target` to polyfill.** It rewrites syntax only.
+- **Forgetting `dom`** in browser code after listing `lib`.
+- **Testing on a newer Node** than production runs.
+
+<Exercise title="Count words">
+
+Count the words of `"to be or not to be"` in a `Map`, using `getOrInsert` to read the current count. Expected output: `to=2 be=2 or=1 not=1`.
+
+<Solution>
+
+```ts title="ex_tl_count.ts"
+const words = "to be or not to be".split(" ");
+const counts = new Map<string, number>();
+
+for (const word of words) {
+  counts.set(word, counts.getOrInsert(word, 0) + 1);
+}
+
+console.log([...counts].map(([w, n]) => `${w}=${n}`).join(" "));
+export {};
+```
+
+```text
+to=2 be=2 or=1 not=1
+```
+
+</Solution>
+
+</Exercise>
+
+<Exercise title="Days between releases">
+
+TypeScript 6.0.2 was published on 2026-03-23 and 7.0.2 on 2026-07-08. Use `Temporal.PlainDate` to print the number of days between them. Expected output: `107`.
+
+<Solution>
+
+```ts title="ex_tl_days.ts"
+const release = Temporal.PlainDate.from("2026-03-23");
+const native = Temporal.PlainDate.from("2026-07-08");
+
+console.log(release.until(native, { largestUnit: "day" }).days);
+export {};
+```
+
+```text
+107
+```
+
+</Solution>
+
+</Exercise>
+
+<Exercise title="Fall back safely">
+
+Write `getOr(map, key, value)` that uses `getOrInsert` when the runtime has it and `has`/`set` otherwise. Call it twice on one key, with 1 and then 2. Expected output: `1 1`.
+
+<Solution>
+
+```ts title="ex_tl_fallback.ts"
+function getOr<K, V>(map: Map<K, V>, key: K, value: V): V {
+  if (typeof map.getOrInsert === "function") {
+    return map.getOrInsert(key, value);
+  }
+  if (!map.has(key)) map.set(key, value);
+  return map.get(key) as V;
+}
+
+const seen = new Map<string, number>();
+console.log(getOr(seen, "a", 1), getOr(seen, "a", 2));
+export {};
+```
+
+```text
+1 1
+```
+
+After `set` the key exists, so the `as V` states something the compiler cannot work out.
+
+</Solution>
+
+</Exercise>
+
+## Recap
+
+- `target` is about syntax in emitted files; `lib` is about which APIs are declared.
+- Neither adds a missing feature to a runtime.
+- List `lib` explicitly to keep browser globals out of server code.
+
+Next: [testing TypeScript](../testing-typescript/).

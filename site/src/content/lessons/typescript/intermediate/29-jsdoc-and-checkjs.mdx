@@ -1,0 +1,244 @@
+---
+language: typescript
+level: intermediate
+module: TypeScript and JavaScript together
+order: 29
+title: Type-checking JavaScript with JSDoc
+description: Check .js files with the TypeScript compiler using ts-check and JSDoc comments, without converting them.
+minVersion: "5.5"
+objectives:
+  - Turn checking on for one file or a whole project
+  - Type parameters, variables and object shapes with JSDoc tags
+  - Import types from a declaration file with `@import`
+estimatedMinutes: 30
+fundamentals: []
+---
+
+The compiler can check JavaScript. The types live in comments, so Node runs the file as it is. [Types for JavaScript](../../../javascript/intermediate/types-for-js/) introduced the idea; here is the fuller toolbox.
+
+## Turning it on
+
+Put `// @ts-check` on the first line to check one file. To check every `.js` file, set `allowJs` and `checkJs` in `tsconfig.json`. A comment that starts with `/**` holds the types:
+
+```js title="js_basic.mjs"
+// @ts-check
+
+/**
+ * @param {string} name
+ * @param {number} [times]
+ */
+export function greet(name, times = 1) {
+  return Array(times).fill(`hi ${name}`).join(", ");
+}
+
+console.log(greet("Ada", 2));
+```
+The brackets in `[times]` make it optional.
+
+```bash frame="terminal"
+node js_basic.mjs
+```
+
+```text
+hi Ada, hi Ada
+```
+Comments are not ignored by the checker. A wrong argument is reported, although the program runs:
+
+```js title="js_wrong.mjs"
+// @ts-check
+
+/** @param {string} name */
+function shout(name) {
+  return `${name}!`;
+}
+
+console.log(shout(String(42)));
+console.log(shout(42));
+```
+Check the file without a project by naming it:
+
+```bash frame="terminal"
+npx tsc --noEmit --ignoreConfig --allowJs --pretty false js_wrong.mjs
+```
+
+```text
+js_wrong.mjs(9,19): error TS2345: Argument of type 'number' is not assignable to parameter of type 'string'.
+```
+
+## Named types
+
+Keep larger shapes in a declaration file, which holds types only:
+
+```ts title="types.d.ts"
+export interface Task {
+  title: string;
+  done: boolean;
+}
+```
+`@import` (TypeScript 5.5) brings a type into a JavaScript file with the same syntax as `import type`. `@typedef` names a type inside the file, here built with [`Pick`](../built-in-utility-types/):
+
+```js title="js_typedef.mjs"
+// @ts-check
+/** @import { Task } from "./types.js" */
+
+/** @typedef {Pick<Task, "title">} Draft */
+
+/** @type {Draft} */
+const draft = { title: "write docs" };
+
+/** @type {Task} */
+const task = { ...draft, done: false };
+
+console.log(task);
+```
+The import is inside a comment, so Node never looks for `types.js`.
+
+```bash frame="terminal"
+node js_typedef.mjs
+```
+
+```text
+{ title: 'write docs', done: false }
+```
+## satisfies
+
+`@satisfies` is the comment form of the [`satisfies` operator](../satisfies-operator/): it checks a value and keeps its own type.
+
+```js title="js_satisfies.mjs"
+// @ts-check
+
+/** @satisfies {Record<string, [number, number]>} */
+const sizes = {
+  small: [1, 2],
+  large: [3, 4],
+};
+
+console.log(Object.keys(sizes), sizes.small[0]);
+```
+The keys remain `small` and `large`, not any string.
+
+```bash frame="terminal"
+node js_satisfies.mjs
+```
+
+```text
+[ 'small', 'large' ] 1
+```
+## What TypeScript 7 no longer reads
+
+Older tools allowed Closure-style comments and pre-class JavaScript. <Since v="7.0" /> several of these are not understood ([TypeScript 7 change list](https://github.com/microsoft/typescript-go/blob/main/CHANGES.md)):
+
+| Old form | Write instead |
+|---|---|
+| `{function(string): void}` | `{(s: string) => void}` |
+| `{?}` | `{unknown}` or `{any}` |
+| `@enum` used as a type | `@typedef` of a union |
+| `function C() {}` with `C.prototype.m` | `class C {}` |
+
+A constructor function such as `function Counter() { this.n = 0; }` now reports TS2683 and TS7009 where `new` is used. Upgrading to 7 is a good moment to search for these.
+
+## Common pitfalls
+
+- **Using `//` or `/*` for tags.** Only `/**` comments are read.
+- **Forgetting `// @ts-check`.** Without it or `checkJs`, the file is not checked.
+- **Writing the `.js` path of an `@import` wrong.** It is resolved like any import.
+- **Casting away errors.** `/** @type {any} */ (value)` hides the problem.
+
+<Exercise title="Total a cart">
+
+In a checked `.mjs` file, define a `Line` typedef and a `total` function, and sum tea (3 × 2) and cake (4 × 1). Expected output: `10`.
+
+<Solution>
+
+```js title="ex_js_total.mjs"
+// @ts-check
+
+/** @typedef {{ name: string, price: number, qty: number }} Line */
+
+/** @param {readonly Line[]} lines */
+function total(lines) {
+  return lines.reduce((sum, line) => sum + line.price * line.qty, 0);
+}
+
+console.log(total([
+  { name: "tea", price: 3, qty: 2 },
+  { name: "cake", price: 4, qty: 1 },
+]));
+```
+
+```text
+10
+```
+
+</Solution>
+
+</Exercise>
+
+<Exercise title="A status union">
+
+Type `mark(status)` so that only `"todo"` and `"done"` are accepted, returning `[ ]` or `[x]`. Print both, done first. Expected output: `[x] [ ]`.
+
+<Solution>
+
+```js title="ex_js_status.mjs"
+// @ts-check
+
+/** @typedef {"todo" | "done"} Status */
+
+/**
+ * @param {Status} status
+ * @returns {string}
+ */
+function mark(status) {
+  return status === "done" ? "[x]" : "[ ]";
+}
+
+console.log(mark("done"), mark("todo"));
+```
+
+```text
+[x] [ ]
+```
+
+Calling `mark("later")` now reports an error.
+
+</Solution>
+
+</Exercise>
+
+<Exercise title="A generic in comments">
+
+`@template T` declares a type parameter. Write `last(items)` returning `T | undefined`, and print the last of `[1, 2, 3]` with `toFixed(1)` and of `["a"]` in upper case. Expected output: `3.0 A`.
+
+<Solution>
+
+```js title="ex_js_generic.mjs"
+// @ts-check
+
+/**
+ * @template T
+ * @param {readonly T[]} items
+ * @returns {T | undefined}
+ */
+function last(items) {
+  return items.at(-1);
+}
+
+console.log(last([1, 2, 3])?.toFixed(1), last(["a"])?.toUpperCase());
+```
+
+```text
+3.0 A
+```
+
+</Solution>
+
+</Exercise>
+
+## Recap
+
+- `// @ts-check` or `checkJs` checks JavaScript.
+- `@param`, `@type`, `@typedef`, `@import` and `@satisfies` carry the types.
+- TypeScript 7 expects TypeScript-style JSDoc and classes.
+
+Next: [migrating a project](../migrating-js-to-ts/).

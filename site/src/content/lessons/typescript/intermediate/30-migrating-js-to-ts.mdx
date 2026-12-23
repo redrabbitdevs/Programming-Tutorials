@@ -1,0 +1,235 @@
+---
+language: typescript
+level: intermediate
+module: TypeScript and JavaScript together
+order: 30
+title: Migrating a JavaScript project
+description: Move a project to TypeScript one file at a time, keeping it running, and tighten the checks at the end.
+minVersion: "5.7"
+objectives:
+  - Let JavaScript and TypeScript files import each other
+  - Convert files in dependency order
+  - Track leftover problems with `@ts-expect-error`
+estimatedMinutes: 35
+fundamentals: []
+---
+
+Rewriting a whole program at once stalls. A migration works when the program runs after every step, so you move one file, check, run and commit.
+
+## The starting point
+
+A small shop has three files. Here is the money helper:
+
+```js title="money.js"
+export function format(cents) {
+  return `$${(cents / 100).toFixed(2)}`;
+}
+```
+
+And the cart, which adds up lines:
+
+```js title="cart.js"
+export function total(lines) {
+  return lines.reduce((sum, line) => sum + line.price * line.qty, 0);
+}
+```
+
+The entry point has already been renamed to `main.ts`:
+
+```ts title="main.ts (before)"
+import { total } from "./cart.js";
+import { format } from "./money.js";
+
+console.log(format(total([{ price: 250, qty: 2 }])));
+```
+
+## Step 1: allow JavaScript
+
+Under `strict`, importing a `.js` file without types is an error:
+
+```text
+main.ts(1,23): error TS7016: Could not find a declaration file for module './cart.js'. '/home/you/shop/cart.js' implicitly has an 'any' type.
+```
+
+`allowJs` lets the compiler read the file and infer what it can:
+
+```json title="tsconfig.json"
+{
+  "compilerOptions": {
+    "noEmit": true,
+    "module": "nodenext",
+    "target": "esnext",
+    "types": [],
+    "allowJs": true,
+    "strict": false
+  },
+  "include": ["*.ts", "*.js"]
+}
+```
+
+`strict` is off for now, so that the first commit is green. Add `checkJs: true` when you want the old files checked too.
+
+## Step 2: rename leaves first
+
+Start with files that import nothing of yours, since their types flow outward. `money.js` becomes `money.ts`:
+
+```ts title="money.ts"
+export type Cents = number;
+
+export function format(cents: Cents): string {
+  return `$${(cents / 100).toFixed(2)}`;
+}
+```
+Then `cart.js`, which needs a shape for a line:
+
+```ts title="cart.ts"
+import type { Cents } from "./money.ts";
+
+export interface Line {
+  name: string;
+  price: Cents;
+  qty: number;
+}
+
+export function total(lines: readonly Line[]): Cents {
+  return lines.reduce((sum, line) => sum + line.price * line.qty, 0);
+}
+```
+Update the imports to `.ts` paths, and set `rewriteRelativeImportExtensions` (or `allowImportingTsExtensions` when you only check). The finished entry point:
+
+```ts title="main.ts"
+import { total, type Line } from "./cart.ts";
+import { format } from "./money.ts";
+
+const lines: Line[] = [
+  { name: "tea", price: 250, qty: 2 },
+  { name: "cake", price: 400, qty: 1 },
+];
+
+console.log(format(total(lines)));
+```
+```bash frame="terminal"
+node main.ts
+```
+
+```text
+$9.00
+```
+`import type` and inline `type` are needed for types, because [Node strips each file alone](../../beginner/type-only-imports/).
+
+## Step 3: tighten
+
+With every file converted, remove `strict: false` (6.0 and later default to `true`; write `"strict": true` for older compilers) and drop `allowJs`. Each error is now a small, local job. Had you kept `checkJs` on and strict on from the start, you would have seen this on day one:
+
+```text
+cart.js(1,23): error TS7006: Parameter 'lines' implicitly has an 'any' type.
+money.js(1,24): error TS7006: Parameter 'cents' implicitly has an 'any' type.
+```
+
+## An error budget
+
+For the last stubborn lines, mark them with a reason and keep count:
+
+```ts
+// @ts-expect-error TODO: type the legacy discount table
+applyDiscount(table, order);
+```
+
+Unlike `// @ts-ignore`, this [reports itself](../../beginner/reading-errors/) once the problem is fixed. Search for it, record the number, and let it only go down.
+
+## Common pitfalls
+
+- **Converting and refactoring together.** A renamed file should behave exactly as before.
+- **Using `any` to finish faster.** Prefer `unknown` at [boundaries](../unknown-at-boundaries/).
+- **Forgetting to update import paths** after renaming, which breaks Node.
+- **Skipping the run.** A type check cannot tell you that behaviour changed.
+
+<Exercise title="A receipt">
+
+Add `receipt(lines)` to the converted shop that returns one `name xqty` row per line and a total row. Print it for two units of tea at 250. Expected output: `tea x2`, then `total $5.00`.
+
+<Solution>
+
+```ts title="ex_mg_receipt.ts"
+import { total, type Line } from "./cart.ts";
+import { format } from "./money.ts";
+
+function receipt(lines: readonly Line[]): string {
+  const rows = lines.map((l) => `${l.name} x${l.qty}`);
+  return [...rows, `total ${format(total(lines))}`].join("\n");
+}
+
+console.log(receipt([{ name: "tea", price: 250, qty: 2 }]));
+```
+
+```text
+tea x2
+total $5.00
+```
+
+</Solution>
+
+</Exercise>
+
+<Exercise title="Convert a config reader">
+
+A JavaScript reader did `const data = JSON.parse(text)` and used `data.currency` and `data.taxRate`. Write the TypeScript version with `unknown` and a guard, for `{"currency":"EUR","taxRate":0.2}`. Expected output: `EUR 0.2`.
+
+<Solution>
+
+```ts title="ex_mg_config.ts"
+type Config = { currency: string; taxRate: number };
+
+function isConfig(data: unknown): data is Config {
+  return typeof data === "object" && data !== null &&
+    "currency" in data && typeof data.currency === "string" &&
+    "taxRate" in data && typeof data.taxRate === "number";
+}
+
+const data: unknown = JSON.parse('{"currency":"EUR","taxRate":0.2}');
+if (isConfig(data)) console.log(data.currency, data.taxRate);
+export {};
+```
+
+```text
+EUR 0.2
+```
+
+</Solution>
+
+</Exercise>
+
+<Exercise title="Missing is not zero">
+
+`prices.get(name)` can be `undefined`. Write `priceOf(name)` that formats the price or says `unknown`, using `format` from `money.ts`. Print tea and coffee. Expected output: `$2.50 unknown`.
+
+<Solution>
+
+```ts title="ex_mg_optional.ts"
+import { format } from "./money.ts";
+
+const prices = new Map<string, number>([["tea", 250]]);
+
+function priceOf(name: string): string {
+  const cents = prices.get(name);
+  return cents === undefined ? "unknown" : format(cents);
+}
+
+console.log(priceOf("tea"), priceOf("coffee"));
+```
+
+```text
+$2.50 unknown
+```
+
+</Solution>
+
+</Exercise>
+
+## Recap
+
+- `allowJs` lets both kinds of file live together.
+- Convert from the leaves of the import graph inward.
+- Turn strictness on at the end, and count the suppressions.
+
+Next: [packages without types](../untyped-packages/).

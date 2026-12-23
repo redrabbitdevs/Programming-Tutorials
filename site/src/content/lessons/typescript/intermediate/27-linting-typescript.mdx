@@ -1,0 +1,281 @@
+---
+language: typescript
+level: intermediate
+module: Configuration and tooling
+order: 27
+title: Linting TypeScript
+description: Add ESLint with type-aware rules from typescript-eslint, and catch floating promises and unsafe any that tsc accepts.
+minVersion: "5.0"
+objectives:
+  - Set up ESLint with typescript-eslint alongside TypeScript 7
+  - Read and fix `no-floating-promises` and the `no-unsafe` family
+  - Separate linting from formatting
+estimatedMinutes: 35
+fundamentals: []
+---
+
+`tsc` checks that types are consistent. A linter checks for code that is consistent and still probably wrong. [Linting and formatting](../../../javascript/intermediate/lint-format/) introduced ESLint; this lesson adds rules that read your types, from [typescript-eslint](https://typescript-eslint.io/).
+
+## Installing beside TypeScript 7
+
+typescript-eslint calls the compiler's JavaScript API, and TypeScript 7.0 does not offer a stable one. Version 8.77 accepts TypeScript below 6.1, so a plain install fails:
+
+```bash frame="terminal"
+npm install -D typescript@7.0.2 eslint typescript-eslint
+```
+
+The output is shortened to the reason:
+
+```text
+npm error Could not resolve dependency:
+npm error peer typescript@">=4.8.4 <6.1.0" from typescript-eslint@8.77.0
+```
+
+You can keep both compilers. Give version 7 an alias, and let the name `typescript` point to a package that carries the 6.0 API:
+
+```bash frame="terminal"
+npm install -D "@typescript/native@npm:typescript@7.0.2" \
+  "typescript@npm:@typescript/typescript6@6.0.2" \
+  eslint @eslint/js typescript-eslint
+```
+
+`npx tsc` is then TypeScript 7 and `npx tsc6` is 6.0:
+
+```bash frame="terminal"
+npx tsc --version
+npx tsc6 --version
+```
+
+```text
+Version 7.0.2
+Version 6.0.3
+```
+
+This arrangement is temporary. Check the supported range on the typescript-eslint site when you set up a new project.
+
+## The config
+
+ESLint reads `eslint.config.mjs`. Start from the recommended sets:
+
+```js title="eslint.config.mjs"
+import eslint from "@eslint/js";
+import { defineConfig } from "eslint/config";
+import tseslint from "typescript-eslint";
+
+export default defineConfig(
+  eslint.configs.recommended,
+  tseslint.configs.recommendedTypeChecked,
+  {
+    languageOptions: {
+      parserOptions: { projectService: true,
+        tsconfigRootDir: import.meta.dirname },
+    },
+  },
+  { files: ["**/*.mjs"], extends: [tseslint.configs.disableTypeChecked] },
+);
+```
+
+`projectService` lets rules ask the type checker questions, using your `tsconfig.json`. The last entry turns those rules off for plain JavaScript files, such as this config, which are not part of the project.
+
+## What it finds
+
+This file passes `tsc`:
+
+```ts title="li_bad.ts"
+async function save(name: string): Promise<void> {
+  if (name === "") throw new Error("empty name");
+  await Promise.resolve();
+}
+
+export function parseName(text: string): string {
+  const data: any = JSON.parse(text);
+  return data.name;
+}
+
+export function addTea(): void {
+  save("tea");
+}
+```
+Lint it:
+
+```bash frame="terminal"
+npx eslint src
+```
+
+Long lines are trimmed here:
+
+```text
+/home/you/lint/src/li_bad.ts
+   7:9   error  Unsafe assignment of an `any` value  .../no-unsafe-assignment
+   7:15  error  Unexpected any. Specify a different type  .../no-explicit-any
+   8:3   error  Unsafe return of a value of type `any`  .../no-unsafe-return
+   8:15  error  Unsafe member access .name on an `any`  .../no-unsafe-member-access
+  12:3   error  Promises must be awaited, ...  .../no-floating-promises
+
+✖ 5 problems (5 errors, 0 warnings)
+```
+
+One `any` causes four errors, because it spreads. The last one is the [floating promise](../async-types/) that `tsc` allows. The fixed file uses [`unknown`](../unknown-at-boundaries/) and `await`:
+
+```ts title="li_good.ts"
+async function save(name: string): Promise<void> {
+  if (name === "") throw new Error("empty name");
+  await Promise.resolve();
+}
+
+export function parseName(text: string): string {
+  const data: unknown = JSON.parse(text);
+  if (typeof data === "object" && data !== null && "name" in data) {
+    if (typeof data.name === "string") return data.name;
+  }
+  throw new Error("no name");
+}
+
+export async function addTea(): Promise<void> {
+  await save("tea");
+}
+```
+## Promises where void is expected
+
+`no-misused-promises` covers the case where an `async` function is passed to something that ignores its result:
+
+```ts title="li_callback.ts"
+function pause(): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, 5));
+}
+
+export async function visit(names: string[]): Promise<void> {
+  names.forEach(async (name) => {
+    await pause();
+    console.log(name);
+  });
+  console.log("done");
+}
+
+await visit(["a", "b"]);
+```
+```bash frame="terminal"
+node li_callback.ts
+```
+
+```text
+done
+a
+b
+```
+`forEach` does not wait, so `done` prints first. ESLint reports the callback, and also `require-await`, because `visit` is `async` and never awaits.
+
+## Formatting is a separate job
+
+Lint rules look for mistakes. A formatter such as [Prettier](https://prettier.io/) decides spacing and line breaks, and it handles TypeScript with no extra setup:
+
+```bash frame="terminal"
+npx prettier --write src
+```
+
+Run `tsc`, `eslint` and the formatter's `--check` in your test script or CI.
+
+## Common pitfalls
+
+- **`eslint-disable` to get to green.** Disable one rule on one line, with the reason.
+- **Leaving out `projectService`.** Type-aware rules then fail to run.
+- **`void save()` to silence a floating promise.** The rejection is still unhandled.
+- **Expecting the linter to replace `tsc`.** It does not report type errors.
+
+<Exercise title="Wait for each name">
+
+Rewrite `visit` so that it prints `a`, `b` and then `done`, and lints clean. Expected output: `a`, `b`, `done`.
+
+<Solution>
+
+```ts title="ex_li_loop.ts"
+function pause(): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, 5));
+}
+
+async function visit(names: string[]): Promise<void> {
+  for (const name of names) {
+    await pause();
+    console.log(name);
+  }
+  console.log("done");
+}
+
+await visit(["a", "b"]);
+export {};
+```
+
+```text
+a
+b
+done
+```
+
+`for...of` with `await` runs one after another. Use `Promise.all` over `map` to run them together.
+
+</Solution>
+
+</Exercise>
+
+<Exercise title="No any">
+
+Write `countKeys(text)` that parses JSON into `unknown` and returns the number of keys of an object, or 0. Call it with `{"a":1,"b":2}` and `7`. Expected output: `2 0`.
+
+<Solution>
+
+```ts title="ex_li_count.ts"
+function countKeys(text: string): number {
+  const data: unknown = JSON.parse(text);
+  if (typeof data !== "object" || data === null) return 0;
+  return Object.keys(data).length;
+}
+
+console.log(countKeys('{"a":1,"b":2}'), countKeys("7"));
+export {};
+```
+
+```text
+2 0
+```
+
+</Solution>
+
+</Exercise>
+
+<Exercise title="Handle every failure">
+
+`send(id)` rejects for ids above 1. Send 1, 2 and 3 and report how many worked, leaving no promise unhandled. Expected output: `1 sent, 2 failed`.
+
+<Solution>
+
+```ts title="ex_li_void.ts"
+async function send(id: number): Promise<void> {
+  await Promise.resolve();
+  if (id > 1) throw new Error(`could not send ${id}`);
+}
+
+async function sendAll(ids: number[]): Promise<void> {
+  const results = await Promise.allSettled(ids.map(send));
+  const failed = results.filter((r) => r.status === "rejected").length;
+  console.log(`${ids.length - failed} sent, ${failed} failed`);
+}
+
+await sendAll([1, 2, 3]);
+export {};
+```
+
+```text
+1 sent, 2 failed
+```
+
+</Solution>
+
+</Exercise>
+
+## Recap
+
+- Type-aware rules catch what the compiler allows: floating promises, misused promises and spreading `any`.
+- typescript-eslint needs the 6.0 API, so install both compilers.
+- Leave layout to a formatter.
+
+Next: [build and emit](../build-and-emit/).

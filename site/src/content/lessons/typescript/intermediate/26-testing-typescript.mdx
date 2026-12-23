@@ -1,0 +1,257 @@
+---
+language: typescript
+level: intermediate
+module: Configuration and tooling
+order: 26
+title: Testing TypeScript code
+description: Run TypeScript tests with node --test, type-check them with tsc, and test your types as well as your values.
+minVersion: "5.8"
+objectives:
+  - Run `.test.ts` files with Node's built-in test runner
+  - Combine `tsc --noEmit` and `node --test` in one script
+  - Assert that wrong code fails to compile with `@ts-expect-error`
+estimatedMinutes: 30
+fundamentals: ["fundamentals/beginner/25-testing-mindset"]
+---
+
+You already know [`node --test`](../../../javascript/intermediate/node-test/). With type stripping it runs TypeScript test files directly, with no build step and no extra package. What it cannot do is check types, so a TypeScript test setup needs two commands.
+
+## The code under test
+
+A small [generic class](../generic-types-and-classes/):
+
+```ts title="stack.ts"
+export class Stack<T> {
+  #items: T[] = [];
+  push(item: T): void {
+    this.#items.push(item);
+  }
+  pop(): T | undefined {
+    return this.#items.pop();
+  }
+  get size(): number {
+    return this.#items.length;
+  }
+}
+```
+## A test file
+
+The test imports it with the real extension. `assert/strict` comes from Node:
+
+```ts title="stack.test.ts"
+import assert from "node:assert/strict";
+import { describe, test } from "node:test";
+import { Stack } from "./stack.ts";
+
+describe("Stack", () => {
+  test("pops in reverse order", () => {
+    const stack = new Stack<number>();
+    stack.push(1);
+    stack.push(2);
+    assert.equal(stack.pop(), 2);
+    assert.equal(stack.size, 1);
+  });
+
+  test("is empty at first", () => {
+    assert.equal(new Stack<string>().pop(), undefined);
+  });
+});
+```
+Run the tests by naming nothing: the runner finds files that end in `.test.ts`.
+
+```bash frame="terminal"
+node --test --test-reporter=spec
+```
+
+The report lists each test with its time, which will differ for you:
+
+```text
+▶ Stack
+  ✔ pops in reverse order (1.90785ms)
+  ✔ is empty at first (0.349019ms)
+✔ Stack (5.349966ms)
+ℹ tests 2
+ℹ suites 1
+ℹ pass 2
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 395.267635
+```
+
+A failure shows both values. Change the expected `2` to `1` and the report includes:
+
+```text
+  AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:
+  
+  2 !== 1
+```
+
+## Check the types too
+
+Node removes types without reading them, so a test can pass while the project does not compile. Make one script run both, type check first:
+
+```json title="package.json"
+{
+  "type": "module",
+  "scripts": {
+    "test": "tsc && node --test"
+  }
+}
+```
+
+`tsc` needs a `tsconfig.json` with `noEmit`, so it only checks. Include the test files, so that mistakes inside tests are reported:
+
+```json title="tsconfig.json"
+{
+  "compilerOptions": {
+    "noEmit": true,
+    "module": "nodenext",
+    "types": ["node"],
+    "erasableSyntaxOnly": true,
+    "allowImportingTsExtensions": true
+  },
+  "include": ["*.ts"]
+}
+```
+
+`npm test` now stops at the first type error. `erasableSyntaxOnly` rejects [syntax Node cannot strip](../../beginner/erasable-syntax/).
+
+## Testing types
+
+Some promises a library makes are about what should **not** compile. `// @ts-expect-error` asserts that the next line has a type error:
+
+```ts title="types.test.ts"
+import { test } from "node:test";
+import { Stack } from "./stack.ts";
+
+test("types: a number stack rejects strings", () => {
+  const stack = new Stack<number>();
+  // @ts-expect-error a string is not a number
+  stack.push("one");
+});
+```
+The line runs, since `push` does not check anything at run time. The check is done by `tsc`: if someone loosens `push` to accept `any`, the comment becomes unused and the compiler says so.
+
+```bash frame="terminal"
+npx tsc --pretty false
+```
+
+```text
+types.test.ts(6,3): error TS2578: Unused '@ts-expect-error' directive.
+```
+
+The comment hides **any** error on that line, including a typo. Keep the line small, and write what you expect after the comment.
+
+## Common pitfalls
+
+- **Running only `node --test`.** It never type-checks.
+- **Leaving tests out of `include`.** Their type errors go unnoticed.
+- **Importing `./stack` without `.ts`.** Node cannot resolve it.
+- **One `@ts-expect-error` over a large call.** It can pass for the wrong reason.
+
+<Exercise title="Test a queue">
+
+Write a generic `Queue<T>` and one test that enqueues `"a"` and `"b"` and checks the order, then that the queue is empty. Expected result: 1 test, 1 pass.
+
+<Solution>
+
+```ts title="ex_queue.test.ts"
+import assert from "node:assert/strict";
+import { test } from "node:test";
+
+class Queue<T> {
+  #items: T[] = [];
+  enqueue(item: T): void {
+    this.#items.push(item);
+  }
+  dequeue(): T | undefined {
+    return this.#items.shift();
+  }
+}
+
+test("first in, first out", () => {
+  const queue = new Queue<string>();
+  queue.enqueue("a");
+  queue.enqueue("b");
+  assert.equal(queue.dequeue(), "a");
+  assert.equal(queue.dequeue(), "b");
+  assert.equal(queue.dequeue(), undefined);
+});
+```
+
+Run it with `node --test --test-reporter=spec ex_queue.test.ts`.
+
+</Solution>
+
+</Exercise>
+
+<Exercise title="Test a rejection">
+
+Write an async `load(id)` that throws `RangeError` for a negative id, with one test for success and one using `assert.rejects`. Expected result: 2 tests, 2 pass.
+
+<Solution>
+
+```ts title="ex_reject.test.ts"
+import assert from "node:assert/strict";
+import { test } from "node:test";
+
+async function load(id: number): Promise<string> {
+  if (id < 0) throw new RangeError("bad id");
+  return `user ${id}`;
+}
+
+test("loads a user", async () => {
+  assert.equal(await load(1), "user 1");
+});
+
+test("rejects a negative id", async () => {
+  await assert.rejects(load(-1), RangeError);
+});
+```
+
+Without `await` before `assert.rejects`, the test could end before the check does.
+
+</Solution>
+
+</Exercise>
+
+<Exercise title="Test values and types">
+
+For `total(values: readonly number[])`, test that `[1, 2, 3]` gives 6, and assert at type level that strings are rejected and that a readonly array has no `push`. Expected result: 2 tests, 2 pass, and `tsc` reports nothing.
+
+<Solution>
+
+```ts title="ex_readonly.test.ts"
+import assert from "node:assert/strict";
+import { test } from "node:test";
+
+function total(values: readonly number[]): number {
+  return values.reduce((sum, value) => sum + value, 0);
+}
+
+test("adds values", () => {
+  assert.equal(total([1, 2, 3]), 6);
+});
+
+test("types: rejects strings and keeps the input readonly", () => {
+  // @ts-expect-error strings are not numbers
+  total(["1"]);
+  const values: readonly number[] = [1];
+  // @ts-expect-error readonly arrays have no push
+  values.push(2);
+});
+```
+
+</Solution>
+
+</Exercise>
+
+## Recap
+
+- `node --test` runs `.test.ts` files by type stripping.
+- `tsc && node --test` checks types and behaviour.
+- `@ts-expect-error` tests that something is rejected.
+
+Next: [linting TypeScript](../linting-typescript/).

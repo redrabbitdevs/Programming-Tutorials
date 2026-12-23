@@ -1,0 +1,478 @@
+---
+language: typescript
+level: intermediate
+module: TypeScript and JavaScript together
+order: 33
+title: "Project: a tested, typed API client"
+description: Build a fetch client with generics, a Result type, validators, retries and tests, checked by tsc and run by Node.
+minVersion: "6.0"
+objectives:
+  - Model every failure as one discriminated union
+  - Write a generic request method driven by a type guard
+  - Test retries without waiting for them
+estimatedMinutes: 80
+fundamentals: []
+---
+
+This project ports the JavaScript [tested API client](../../../javascript/intermediate/project-rest-client/) to TypeScript. Types replace the error classes and the JSDoc, and the compiler checks that each failure is handled. Use **Node 24** or later.
+
+## Layout and setup
+
+```text
+client/
+  package.json  tsconfig.json  demo.ts
+  src/      result.ts  user.ts  send.ts  client.ts
+  support/  api.ts            (a mock server)
+  test/     client.test.ts
+```
+
+The `package.json` checks types before it tests:
+
+```json title="package.json"
+{
+  "type": "module",
+  "scripts": { "test": "tsc && node --test" }
+}
+```
+
+Install the tools:
+
+```bash frame="terminal"
+npm install -D typescript@7 @types/node
+```
+
+The config relies on the 6.0 defaults for `strict`:
+
+```json title="tsconfig.json"
+{
+  "compilerOptions": {
+    "noEmit": true,
+    "module": "nodenext",
+    "target": "esnext",
+    "types": ["node"],
+    "erasableSyntaxOnly": true,
+    "verbatimModuleSyntax": true,
+    "allowImportingTsExtensions": true
+  }
+}
+```
+
+## Stage 1: the types
+
+Every way a request can fail is one member of a union:
+
+```ts title="result.ts"
+export type ApiError =
+  | { kind: "http"; status: number }
+  | { kind: "network"; message: string }
+  | { kind: "timeout" }
+  | { kind: "aborted" }
+  | { kind: "shape" };
+
+export type Result<T> =
+  | { ok: true; value: T }
+  | { ok: false; error: ApiError };
+
+export function fail<T>(error: ApiError): Result<T> {
+  return { ok: false, error };
+}
+```
+The data module holds the shape and its guards. `Guard<T>` names "a function that proves a value is a `T`":
+
+```ts title="user.ts"
+export interface User {
+  id: number;
+  name: string;
+}
+
+export type Guard<T> = (data: unknown) => data is T;
+
+export function isUser(data: unknown): data is User {
+  return typeof data === "object" && data !== null &&
+    "id" in data && typeof data.id === "number" &&
+    "name" in data && typeof data.name === "string";
+}
+
+export function isUsers(data: unknown): data is User[] {
+  return Array.isArray(data) && data.every(isUser);
+}
+```
+## Stage 2: one attempt
+
+`send` returns a `Result<unknown>`: it knows about HTTP, not about users. It begins with a timeout combined with the caller's signal:
+
+```ts title="send.ts"
+import { fail, type Result } from "./result.ts";
+
+export interface Limits {
+  timeoutMs: number;
+  signal?: AbortSignal | undefined;
+}
+
+export async function send(
+  url: URL,
+  init: RequestInit,
+  { timeoutMs, signal }: Limits,
+): Promise<Result<unknown>> {
+  const signals = [AbortSignal.timeout(timeoutMs)];
+  if (signal) signals.push(signal);
+  try {
+    const options = { ...init, signal: AbortSignal.any(signals) };
+    const response = await fetch(url, options);
+```
+The rest reads the response and sorts failures. A caller's abort is checked first, because it must never be retried:
+
+```ts title="send.ts (continued)"
+    const text = await response.text();
+    if (!response.ok) {
+      return fail({ kind: "http", status: response.status });
+    }
+    return { ok: true, value: JSON.parse(text) };
+  } catch (error) {
+    if (signal?.aborted) return fail({ kind: "aborted" });
+    if (error instanceof Error && error.name === "TimeoutError") {
+      return fail({ kind: "timeout" });
+    }
+    return fail({ kind: "network", message: String(error) });
+  }
+}
+```
+## Stage 3: the client
+
+The imports and options come first. The options include a `wait` function, so that tests can replace real delays:
+
+```ts title="client.ts"
+import { setTimeout as sleep } from "node:timers/promises";
+import { fail, type ApiError, type Result } from "./result.ts";
+import { send } from "./send.ts";
+import type { Guard } from "./user.ts";
+
+export interface ClientOptions {
+  baseUrl: string;
+  retries?: number;
+  timeoutMs?: number;
+  wait?: (ms: number, signal?: AbortSignal) => Promise<unknown>;
+}
+```
+Only server errors, timeouts and network failures are worth repeating. `createClient` then fills in the defaults:
+
+```ts title="client.ts (continued)"
+function retryable(error: ApiError): boolean {
+  if (error.kind === "http") return error.status >= 500;
+  return error.kind === "network" || error.kind === "timeout";
+}
+
+const realWait = (ms: number, signal?: AbortSignal) =>
+  sleep(ms, undefined, signal ? { signal } : {});
+
+export function createClient(options: ClientOptions) {
+  const { baseUrl, retries = 2, timeoutMs = 1000 } = options;
+  const wait = options.wait ?? realWait;
+```
+`get` is generic in `T`, which the guard decides. It loops until the result is final:
+
+```ts title="client.ts (continued)"
+  async function get<T>(
+    path: string,
+    guard: Guard<T>,
+    signal?: AbortSignal,
+  ): Promise<Result<T>> {
+    const url = new URL(path, baseUrl);
+    for (let attempt = 0; ; attempt++) {
+      const result = await send(url, {}, { timeoutMs, signal });
+      if (result.ok) return check(result.value, guard);
+      if (attempt >= retries || !retryable(result.error)) return result;
+      try {
+        await wait(100 * 2 ** attempt, signal);
+      } catch {
+        return fail({ kind: "aborted" });
+      }
+    }
+  }
+```
+`post` makes one attempt, since repeating it could create two records. `check` turns validated data into a `Result<T>`:
+
+```ts title="client.ts (continued)"
+  async function post<T>(
+    path: string,
+    body: unknown,
+    guard: Guard<T>,
+  ): Promise<Result<T>> {
+    const url = new URL(path, baseUrl);
+    const init = { method: "POST", body: JSON.stringify(body) };
+    const result = await send(url, init, { timeoutMs });
+    return result.ok ? check(result.value, guard) : result;
+  }
+
+  return { get, post };
+}
+
+function check<T>(data: unknown, guard: Guard<T>): Result<T> {
+  return guard(data) ? { ok: true, value: data } : fail({ kind: "shape" });
+}
+```
+## Stage 4: try it
+
+The mock server in `support/` keeps two users. It is the [server from the last lesson](../typing-http-and-json/) with two controls: `state.failures` makes it answer 503 that many times, and `state.requests` counts calls.
+
+```ts title="api.ts"
+import { createServer } from "node:http";
+import { text } from "node:stream/consumers";
+import type { User } from "../src/user.ts";
+
+export async function startApi() {
+  const users: User[] = [{ id: 1, name: "Ada" }, { id: 2, name: "Alan" }];
+  const state = { requests: 0, failures: 0 };
+
+  const server = createServer(async (req, res) => {
+    state.requests++;
+    const reply = (status: number, data: unknown) => {
+      res.writeHead(status, { "content-type": "application/json" });
+      res.end(JSON.stringify(data));
+    };
+```
+The routes follow. The `as` on the request body is acceptable only because this is a test helper:
+
+```ts title="api.ts (continued)"
+    if (state.failures > 0) {
+      state.failures--;
+      return reply(503, { error: "busy" });
+    }
+    if (req.method === "POST" && req.url === "/users") {
+      const body: unknown = JSON.parse(await text(req));
+      const { name } = body as { name: string };
+      const user = { id: users.length + 1, name };
+      users.push(user);
+      return reply(201, user);
+    }
+    if (req.url === "/users") return reply(200, users);
+    const user = users.find((u) => req.url === `/users/${u.id}`);
+    return user ? reply(200, user) : reply(404, { error: "missing" });
+  });
+```
+It returns its address, the controls and a `stop` function:
+
+```ts title="api.ts (continued)"
+  await new Promise<void>((ok) => server.listen(0, "127.0.0.1", ok));
+  const address = server.address();
+  const port = typeof address === "object" ? address?.port : 0;
+  const stop = () => {
+    server.closeAllConnections();
+    server.close();
+  };
+  return { url: `http://127.0.0.1:${port}`, state, stop };
+}
+```
+The demo:
+
+```ts title="demo.ts"
+import { createClient } from "./src/client.ts";
+import { isUser } from "./src/user.ts";
+import { startApi } from "./support/api.ts";
+
+const api = await startApi();
+const client = createClient({ baseUrl: api.url });
+
+console.log(await client.get("/users/1", isUser));
+console.log(await client.get("/users/9", isUser));
+api.state.failures = 2;
+const retried = await client.get("/users/2", isUser);
+console.log(retried.ok, api.state.requests);
+api.stop();
+```
+```bash frame="terminal"
+node demo.ts
+```
+
+```text
+{ ok: true, value: { id: 1, name: 'Ada' } }
+{ ok: false, error: { kind: 'http', status: 404 } }
+true 5
+```
+Five requests: one for Ada, one for the missing user, and three for Alan.
+
+## Stage 5: tests
+
+A helper starts a server and a client whose `wait` only records:
+
+```ts title="client.test.ts"
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { createClient } from "../src/client.ts";
+import { isUser, isUsers } from "../src/user.ts";
+import { startApi } from "../support/api.ts";
+
+async function setup() {
+  const api = await startApi();
+  const waits: number[] = [];
+  const client = createClient({
+    baseUrl: api.url,
+    wait: async (ms) => waits.push(ms),
+  });
+  return { api, client, waits };
+}
+```
+Each test stops its server with `t.after`:
+
+```ts title="client.test.ts (continued)"
+test("returns typed data", async (t) => {
+  const { api, client } = await setup();
+  t.after(api.stop);
+  const result = await client.get("/users", isUsers);
+  assert.equal(result.ok && result.value.length, 2);
+});
+
+test("retries a 503 with growing waits", async (t) => {
+  const { api, client, waits } = await setup();
+  t.after(api.stop);
+  api.state.failures = 2;
+  const result = await client.get("/users/1", isUser);
+  assert.equal(result.ok, true);
+  assert.deepEqual(waits, [100, 200]);
+});
+```
+The last one checks that a 404 is not retried:
+
+```ts title="client.test.ts (continued)"
+test("does not retry a 404", async (t) => {
+  const { api, client } = await setup();
+  t.after(api.stop);
+  const result = await client.get("/users/9", isUser);
+  assert.deepEqual(result, {
+    ok: false,
+    error: { kind: "http", status: 404 },
+  });
+  assert.equal(api.state.requests, 1);
+});
+```
+`npm test` runs `tsc`, then the tests. The report ends with:
+
+```text title="npm test"
+ℹ tests 3
+ℹ suites 0
+ℹ pass 3
+ℹ fail 0
+```
+
+## Common pitfalls
+
+- **Retrying `POST`.** It may create duplicates.
+- **A `catch` that returns one "failed" value.** Callers cannot choose what to do.
+- **Real delays in tests.** Pass `wait` in.
+- **Forgetting `stop()`.** The test process hangs.
+
+<Exercise title="Describe every error">
+
+Write `describe(error: ApiError)` with a `switch` that returns a message for each kind, and `satisfies never` in `default`. Print it for a 404 and a timeout. Expected output: `server said 404`, then `too slow`.
+
+<Solution>
+
+```ts title="ex_cl_describe.ts"
+import type { ApiError } from "./src/result.ts";
+
+function describe(error: ApiError): string {
+  switch (error.kind) {
+    case "http":
+      return `server said ${error.status}`;
+    case "network":
+      return "could not connect";
+    case "timeout":
+      return "too slow";
+    case "aborted":
+      return "cancelled";
+    case "shape":
+      return "unexpected data";
+    default:
+      return error satisfies never;
+  }
+}
+
+console.log(describe({ kind: "http", status: 404 }));
+console.log(describe({ kind: "timeout" }));
+```
+
+```text
+server said 404
+too slow
+```
+
+A new kind in `ApiError` now [fails to compile here](../../beginner/exhaustiveness/).
+
+</Solution>
+
+</Exercise>
+
+<Exercise title="POST is not retried">
+
+Post Grace, then set `failures` to 1 and post Linus. Print the first result, then whether the second succeeded and how many requests were made. Expected: Grace gets id 3, then `false 2`.
+
+<Solution>
+
+```ts title="ex_cl_post.ts"
+import { createClient } from "./src/client.ts";
+import { isUser } from "./src/user.ts";
+import { startApi } from "./support/api.ts";
+
+const api = await startApi();
+const client = createClient({ baseUrl: api.url });
+
+console.log(await client.post("/users", { name: "Grace" }, isUser));
+api.state.failures = 1;
+const second = await client.post("/users", { name: "Linus" }, isUser);
+console.log(second.ok, api.state.requests);
+api.stop();
+```
+
+```text
+{ ok: true, value: { id: 3, name: 'Grace' } }
+false 2
+```
+
+</Solution>
+
+</Exercise>
+
+<Exercise title="Abort during the backoff">
+
+Make `wait` abort the caller's signal and throw, with 5 failures queued. Print the result and the request count. Expected result: kind `aborted`, after 1 request.
+
+<Solution>
+
+```ts title="ex_cl_abort.ts"
+import { createClient } from "./src/client.ts";
+import { isUser } from "./src/user.ts";
+import { startApi } from "./support/api.ts";
+
+const api = await startApi();
+api.state.failures = 5;
+const stop = new AbortController();
+const client = createClient({
+  baseUrl: api.url,
+  wait: (_ms, signal) => {
+    stop.abort();
+    signal?.throwIfAborted();
+    return Promise.resolve();
+  },
+});
+
+console.log(await client.get("/users/1", isUser, stop.signal));
+console.log(api.state.requests);
+api.stop();
+```
+
+```text
+{ ok: false, error: { kind: 'aborted' } }
+1
+```
+
+</Solution>
+
+</Exercise>
+
+## Recap
+
+- One union describes every failure, and `switch` can prove all are handled.
+- A guard turns `unknown` into `T` and drives the generic type.
+- Inject time, so tests are fast.
+
+This completes the intermediate level.
