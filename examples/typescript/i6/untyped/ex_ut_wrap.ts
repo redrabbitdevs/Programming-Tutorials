@@ -1,11 +1,11 @@
 import slug from "#slug";
 
-type Slug = string & { readonly __slug: true };
+type Slug = string;
 
 function toSlug(title: string): Slug {
   const result = slug(title);
   if (result === "" || result === "-") throw new Error("empty slug");
-  return result as Slug;
+  return result;
 }
 
 console.log(toSlug("Type Operators"));

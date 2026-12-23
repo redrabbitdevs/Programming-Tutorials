@@ -40,3 +40,15 @@ test("does not retry a 404", async (t) => {
   });
   assert.equal(api.state.requests, 1);
 });
+
+test("does not retry an HTML reply", async (t) => {
+  let requests = 0;
+  t.mock.method(globalThis, "fetch", async () => {
+    requests++;
+    return new Response("<h1>Welcome</h1>");
+  });
+  const client = createClient({ baseUrl: "http://localhost" });
+  const result = await client.get("/users/1", isUser);
+  assert.deepEqual(result, { ok: false, error: { kind: "shape" } });
+  assert.equal(requests, 1);
+});

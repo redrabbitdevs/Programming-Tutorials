@@ -24,7 +24,7 @@ An import string such as `"./area.ts"` or `"zod"` has to be turned into a file. 
 |---|---|---|
 | `nodenext` | code that Node loads | yes |
 | `preserve` | code a bundler reads | no |
-| `node20` <Since v="5.9" /> | behaviour frozen at Node 20 | yes |
+| `node20` <Since v="5.9" /> | a model of Node 20 that is unlikely to gain new behaviour | yes |
 
 `preserve` implies `moduleResolution: bundler`, which accepts `"./sizes"` because bundlers do. Node does not. Take these two files:
 
@@ -65,14 +65,22 @@ Old projects used `baseUrl` and `paths` to avoid `../../..`. `baseUrl` is gone i
 }
 ```
 
-The area function lives in `src/lib/area.ts`:
+The package has two source files. The area function lives in `src/lib/area.ts`:
 
 ```ts title="area.ts"
 export function squareArea(side: number): number {
   return side * side;
 }
 ```
-The `.ts` is in the map, so the import leaves it off. Writing `#lib/area.ts` here would fail under `rewriteRelativeImportExtensions` with TS2877, because the compiler only rewrites relative paths. Any file in the package can use the alias, however deep it sits:
+
+The entry point, `src/index.ts`, re-exports it and adds a unit:
+
+```ts title="index.ts"
+export { squareArea } from "./lib/area.ts";
+export const unit = "cm";
+```
+
+The `.ts` is in the map, so the import leaves it off. Writing `#lib/area.ts` here fails: the map adds a second `.ts`, so `tsc` reports TS2307 and Node looks for `area.ts.ts`. Any file in the package can use the alias, however deep it sits:
 
 ```ts title="mr_alias.ts"
 import { squareArea } from "#lib/area";
@@ -202,6 +210,8 @@ console.log(squareArea(12));
 </Solution>
 
 </Exercise>
+
+In a type position, `typeof import("x")` means "the type of the module `x`": everything it exports, without loading it. The last exercise needs it.
 
 <Exercise title="List the public names">
 

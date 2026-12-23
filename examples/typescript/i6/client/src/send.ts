@@ -19,7 +19,11 @@ export async function send(
     if (!response.ok) {
       return fail({ kind: "http", status: response.status });
     }
-    return { ok: true, value: JSON.parse(text) };
+    try {
+      return { ok: true, value: JSON.parse(text) };
+    } catch {
+      return fail({ kind: "shape" });
+    }
   } catch (error) {
     if (signal?.aborted) return fail({ kind: "aborted" });
     if (error instanceof Error && error.name === "TimeoutError") {

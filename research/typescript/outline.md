@@ -95,13 +95,15 @@ Assumes the JavaScript Beginner level (modules B1 to B6), plus the JavaScript In
 
 ## Intermediate (33 lessons)
 
+Assumes TypeScript Beginner and the JavaScript Intermediate level (lessons 21, 22, 24 to 27, 29, 32 and 33 build on async, npm, `node:test`, lint, Temporal, HTTP and the REST client).
+
 ### Module I1 - Generics (7)
 
 | slug | title | objectives | key concepts | minVersion | exercise idea |
 |---|---|---|---|---|---|
 | `generic-functions` | Generic functions | Write functions that keep type information | type parameters, inference of type arguments, explicit `<T>` at call sites, the "use a generic only to relate two things" rule | TS 5.0 / Node 22 | Typed `first`, `last`, `groupBy` |
 | `generic-constraints` | Constraints and keyof | Limit what a type parameter accepts | `extends`, `keyof`, `K extends keyof T`, `pluck` | TS 5.0 / Node 22 | Type-safe `pick(obj, keys)` |
-| `generic-types-and-classes` | Generic interfaces, aliases and classes | Build reusable containers | `Box<T>`, `Result<T, E>`, generic classes, defaults `<T = string>` [JS:data-structures-js] | TS 5.0 / Node 22 | Generic `Stack<T>` and `Queue<T>` |
+| `generic-types-and-classes` | Generic interfaces, aliases and classes | Build reusable containers | `Box<T>`, `Result<T, E>`, generic classes, defaults `<T = string>`, construct signatures `new () => T`, class types in generics, `InstanceType` [JS:data-structures-js] | TS 5.0 / Node 22 | Generic `Stack<T>` and `Queue<T>` |
 | `const-type-parameters` | const type parameters | Infer literal types without `as const` at the call site | `<const T>` (5.0), readonly inference, when to use it | TS 5.0 / Node 22 | A `routes()` helper that keeps exact paths |
 | `noinfer` | Controlling inference with NoInfer | Stop a parameter from widening a type argument | inference candidates, `NoInfer<T>` (5.4), contextual sensitivity and the 6.0 `this`-less change | TS 6.0 / Node 22 | Fix a `createFSM` helper that accepts invalid states |
 | `generic-patterns` | Generic design patterns | Know when generics help and when they hurt | over-generic code, returning `T` vs `unknown`, builders, typed event emitters | TS 5.0 / Node 22 | Typed event emitter where `on("save", cb)` knows the payload |
@@ -114,7 +116,7 @@ Assumes the JavaScript Beginner level (modules B1 to B6), plus the JavaScript In
 | `keyof-typeof` | keyof and typeof types | Derive types from values | `typeof` in type position, `keyof typeof obj`, single source of truth | TS 5.0 / Node 22 | Derive a union of config keys from a defaults object |
 | `indexed-access-types` | Indexed access types | Look up types inside types | `T["key"]`, `T[number]` for array elements, `(typeof arr)[number]` | TS 5.0 / Node 22 | Extract the element type of an API response array |
 | `conditional-types` | Conditional types | Choose a type based on another | `T extends U ? X : Y`, distribution over unions, `[T] extends [U]` | TS 5.0 / Node 22 | Implement `NonNullable` and `Flatten` yourself |
-| `infer-keyword` | infer | Extract parts of types | `infer` in conditional types, `ReturnType`/`Parameters`/`Awaited` from scratch, `infer X extends string` | TS 5.0 / Node 22 | `ElementOf<T>` and `PromiseValue<T>` |
+| `infer-keyword` | infer | Extract parts of types | `infer` in conditional types, `ReturnType`/`Parameters`/`Awaited` from scratch, `infer X extends string`, variadic tuple types `[...A, ...B]` | TS 5.0 / Node 22 | `ElementOf<T>` and `PromiseValue<T>` |
 | `mapped-types` | Mapped types | Transform every property | `{ [K in keyof T]: ... }`, `readonly`/`?` modifiers and `-`, key remapping with `as` | TS 5.0 / Node 22 | `Getters<T>` that maps `name` to `getName()` |
 | `template-literal-types` | Template literal types | Type string patterns | `` `on${Capitalize<K>}` ``, intrinsic string types, inference through templates (TS 7 splits by code point) | TS 7.0 / Node 22 | Type-safe event names from a list of keys |
 

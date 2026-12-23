@@ -6,10 +6,10 @@ function createMachine<S extends string>(machine: {
   return machine.next[machine.initial];
 }
 
-console.log(
-  createMachine({
-    states: ["on", "off"],
-    initial: "off",
-    next: { on: "off", off: "on" },
-  }),
-);
+const after = createMachine({
+  states: ["on", "off"],
+  initial: "off",
+  next: { on: "off", off: "on" },
+});
+
+console.log(after);
