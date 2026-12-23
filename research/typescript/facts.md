@@ -23,6 +23,7 @@ with tsc 7.0.2 and Node 22.23.4, 24.21.0 and 26.11.1: see `sources/probes.md`.
 | Fact | Value | Source |
 |---|---|---|
 | Latest stable | **TypeScript 7.0.2, published 2026-07-08** (npm `latest`; still latest on 2026-11-13, no later 7.0.x) | [registry.npmjs.org/typescript](https://registry.npmjs.org/typescript) (`sources/npm-registry.md`) |
+| Note (2026-12-23) | npm `latest` is now 7.1.2 (measured in the intermediate review). Its default `target` is `es2026`, and TS2550 suggests `es2026`. It adds `typescript/sync` and `typescript/async`. The course stays on 7.0.2 for now; upgrading is deferred. | npm registry; local install |
 | Pre-releases | 7.1.0-beta (2026-10-20); nightly `next` 7.1.0-dev.20261113.1 | same |
 | Previous line | **6.0**: 6.0.2 on 2026-03-23, last patch **6.0.3 (2026-04-16)**. The last compiler written in TypeScript/JS. | same |
 | Older | 5.9.2 2025-07-31 (5.9.3 2025-09-30); 5.8.2 2025-02-28 | same |

@@ -120,14 +120,18 @@ export async function send(
     const options = { ...init, signal: AbortSignal.any(signals) };
     const response = await fetch(url, options);
 ```
-The rest reads the response and sorts failures. A caller's abort is checked first, because it must never be retried:
+The rest reads the response and sorts failures. A body that is not JSON gets its own `catch`: the server answered, so it is a `shape` failure, not a network one. In the outer `catch`, a caller's abort is checked first, because it must never be retried:
 
 ```ts title="send.ts (continued)"
     const text = await response.text();
     if (!response.ok) {
       return fail({ kind: "http", status: response.status });
     }
-    return { ok: true, value: JSON.parse(text) };
+    try {
+      return { ok: true, value: JSON.parse(text) };
+    } catch {
+      return fail({ kind: "shape" });
+    }
   } catch (error) {
     if (signal?.aborted) return fail({ kind: "aborted" });
     if (error instanceof Error && error.name === "TimeoutError") {
@@ -345,12 +349,28 @@ test("does not retry a 404", async (t) => {
   assert.equal(api.state.requests, 1);
 });
 ```
+A proxy or a wrong URL can answer 200 with a web page. This test replaces `fetch` to check that such a reply is tried only once:
+
+```ts title="client.test.ts (continued)"
+test("does not retry an HTML reply", async (t) => {
+  let requests = 0;
+  t.mock.method(globalThis, "fetch", async () => {
+    requests++;
+    return new Response("<h1>Welcome</h1>");
+  });
+  const client = createClient({ baseUrl: "http://localhost" });
+  const result = await client.get("/users/1", isUser);
+  assert.deepEqual(result, { ok: false, error: { kind: "shape" } });
+  assert.equal(requests, 1);
+});
+```
+
 `npm test` runs `tsc`, then the tests. The report ends with:
 
 ```text title="npm test"
-ℹ tests 3
+ℹ tests 4
 ℹ suites 0
-ℹ pass 3
+ℹ pass 4
 ℹ fail 0
 ```
 

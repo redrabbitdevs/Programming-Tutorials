@@ -1,8 +1,8 @@
 function createLight<S extends string>(
   states: S[],
   start: NoInfer<S>,
-): S {
-  return start;
+): void {
+  console.log(start);
 }
 
-console.log(createLight(["red", "green"], "blue"));
+createLight(["red", "green"], "blue");

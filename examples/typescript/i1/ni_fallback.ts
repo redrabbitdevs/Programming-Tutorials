@@ -6,5 +6,8 @@ function pickColor<C extends string>(
   return allowed.find((color) => color === wanted) ?? fallback;
 }
 
-console.log(pickColor(["red", "blue"], "blue", "red"));
-console.log(pickColor(["red", "blue"], "teal", "red"));
+const first = pickColor(["red", "blue"], "blue", "red");
+const second = pickColor(["red", "blue"], "teal", "red");
+
+console.log(first);
+console.log(second);

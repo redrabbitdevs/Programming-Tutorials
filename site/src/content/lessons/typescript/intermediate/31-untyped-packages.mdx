@@ -24,6 +24,34 @@ The `ms` package converts `"2h"` into milliseconds and ships no types:
 npm install ms@2.1.3
 ```
 
+The commands here need a `package.json` and a `tsconfig.json`. The `imports` map is for the local example later:
+
+```json title="package.json"
+{
+  "type": "module",
+  "imports": {
+    "#slug": "./vendor/slug.js",
+    "#roman": "./vendor/roman.js",
+    "#pad": "./vendor/pad.js"
+  }
+}
+```
+
+The config only checks:
+
+```json title="tsconfig.json"
+{
+  "compilerOptions": {
+    "noEmit": true,
+    "module": "nodenext",
+    "target": "esnext",
+    "types": []
+  }
+}
+```
+
+Save this as `m.ts`:
+
 ```ts title="m.ts"
 import ms from "ms";
 
@@ -76,7 +104,28 @@ export default function slug(text) {
   return text.trim().toLowerCase().replaceAll(/[^a-z0-9]+/g, "-");
 }
 ```
-Its declaration goes in `shims.d.ts`:
+The exercises use two more. Save this as `vendor/roman.js`:
+
+```js title="roman.js"
+export function toRoman(n) {
+  const table = [[10, "X"], [9, "IX"], [5, "V"], [4, "IV"], [1, "I"]];
+  let out = "";
+  for (const [value, glyph] of table) {
+    for (; n >= value; n -= value) out += glyph;
+  }
+  return out;
+}
+```
+
+And this as `vendor/pad.js`:
+
+```js title="pad.js"
+export function pad(value, width, fill = " ") {
+  return String(value).padStart(width, fill);
+}
+```
+
+The declaration for `slug` goes in `shims.d.ts`:
 
 ```ts title="shims.d.ts"
 declare module "#slug" {
@@ -114,7 +163,7 @@ With `--skipLibCheck` there is no error. That helps when two dependencies' types
 ## Common pitfalls
 
 - **A shim file outside `include`.** The declaration is never seen.
-- **A top-level `import` in the shim file.** It becomes a module, and `declare module` then augments instead of declaring.
+- **A top-level `import` or `export` in the shim file.** It becomes a module, so `declare module` tries to augment the package. That fails with TS2665 ("resolves to an untyped module ... which cannot be augmented"), and the import still reports TS7016.
 - **Declaring a default export for a CommonJS package** without checking how it is exported.
 - **Keeping a shim after adding `@types`.** Delete it.
 
@@ -180,19 +229,19 @@ console.log(pad(7, 3, "0"), pad("ab", 4) + "|");
 
 <Exercise title="Wrap it once">
 
-Write `toSlug(title)` around `slug` that returns a type `Slug` and throws on an empty result, so callers depend on your signature rather than the shim. Use `"Type Operators"`. Expected output: `type-operators`.
+Write `toSlug(title)` around `slug` that returns a `Slug` (your own alias for `string`) and throws on an empty result, so callers depend on your signature rather than the shim. Use `"Type Operators"`. Expected output: `type-operators`.
 
 <Solution>
 
 ```ts title="ex_ut_wrap.ts"
 import slug from "#slug";
 
-type Slug = string & { readonly __slug: true };
+type Slug = string;
 
 function toSlug(title: string): Slug {
   const result = slug(title);
   if (result === "" || result === "-") throw new Error("empty slug");
-  return result as Slug;
+  return result;
 }
 
 console.log(toSlug("Type Operators"));

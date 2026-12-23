@@ -123,6 +123,8 @@ With every file converted, remove `strict: false` (6.0 and later default to `tru
 
 ```text
 cart.js(1,23): error TS7006: Parameter 'lines' implicitly has an 'any' type.
+cart.js(2,24): error TS7006: Parameter 'sum' implicitly has an 'any' type.
+cart.js(2,29): error TS7006: Parameter 'line' implicitly has an 'any' type.
 money.js(1,24): error TS7006: Parameter 'cents' implicitly has an 'any' type.
 ```
 
@@ -144,28 +146,49 @@ Unlike `// @ts-ignore`, this [reports itself](../../beginner/reading-errors/) on
 - **Forgetting to update import paths** after renaming, which breaks Node.
 - **Skipping the run.** A type check cannot tell you that behaviour changed.
 
-<Exercise title="A receipt">
+<Exercise title="Convert stock.js">
 
-Add `receipt(lines)` to the converted shop that returns one `name xqty` row per line and a total row. Print it for two units of tea at 250. Expected output: `tea x2`, then `total $5.00`.
+Convert this file to `stock.ts` so that it passes a check with `strict` on. Then, in the same file, call both functions for two teas at 250 and a cake at 400 with none left. Expected output: `500 [ 'cake' ]`.
+
+```js title="stock.js"
+export function value(items) {
+  return items.reduce((sum, item) => sum + item.price * item.count, 0);
+}
+
+export function soldOut(items) {
+  return items.filter((item) => item.count === 0).map((item) => item.name);
+}
+```
 
 <Solution>
 
-```ts title="ex_mg_receipt.ts"
-import { total, type Line } from "./cart.ts";
-import { format } from "./money.ts";
+Name the shape of an item, then annotate each parameter:
 
-function receipt(lines: readonly Line[]): string {
-  const rows = lines.map((l) => `${l.name} x${l.qty}`);
-  return [...rows, `total ${format(total(lines))}`].join("\n");
+```ts title="ex_mg_stock.ts"
+type Item = { name: string; price: number; count: number };
+
+function value(items: readonly Item[]): number {
+  return items.reduce((sum, item) => sum + item.price * item.count, 0);
 }
 
-console.log(receipt([{ name: "tea", price: 250, qty: 2 }]));
+function soldOut(items: readonly Item[]): string[] {
+  return items.filter((item) => item.count === 0).map((item) => item.name);
+}
+
+const items: Item[] = [
+  { name: "tea", price: 250, count: 2 },
+  { name: "cake", price: 400, count: 0 },
+];
+
+console.log(value(items), soldOut(items));
+export {};
 ```
 
 ```text
-tea x2
-total $5.00
+500 [ 'cake' ]
 ```
+
+Check it with `npx tsc --noEmit --ignoreConfig --strict ex_mg_stock.ts`, which prints nothing.
 
 </Solution>
 

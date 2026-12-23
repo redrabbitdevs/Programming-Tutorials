@@ -1,5 +1,5 @@
-function createLight<S extends string>(states: S[], start: S): S {
-  return start;
+function createLight<S extends string>(states: S[], start: S): void {
+  console.log(start);
 }
 
-console.log(createLight(["red", "green"], "blue"));
+createLight(["red", "green"], "blue");

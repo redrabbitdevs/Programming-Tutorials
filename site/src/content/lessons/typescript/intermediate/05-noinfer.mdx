@@ -21,11 +21,11 @@ Every place a type parameter appears in the parameters is a source the compiler 
 A light starts in one of the listed states. A start state that is not listed should be an error.
 
 ```ts title="ni_loose.ts"
-function createLight<S extends string>(states: S[], start: S): S {
-  return start;
+function createLight<S extends string>(states: S[], start: S): void {
+  console.log(start);
 }
 
-console.log(createLight(["red", "green"], "blue"));
+createLight(["red", "green"], "blue");
 ```
 
 It compiles. Check it:
@@ -48,11 +48,11 @@ Wrap the parameter that should not take part. `NoInfer<S>` is the same type as `
 function createLight<S extends string>(
   states: S[],
   start: NoInfer<S>,
-): S {
-  return start;
+): void {
+  console.log(start);
 }
 
-console.log(createLight(["red", "green"], "blue"));
+createLight(["red", "green"], "blue");
 ```
 
 Now only `states` decides `S`.
@@ -62,7 +62,7 @@ npx tsc --noEmit --ignoreConfig --pretty false ni_strict.ts
 ```
 
 ```text
-ni_strict.ts(8,43): error TS2345: Argument of type '"blue"' is not assignable to parameter of type '"green" | "red"'.
+ni_strict.ts(8,31): error TS2345: Argument of type '"blue"' is not assignable to parameter of type '"green" | "red"'.
 ```
 
 A valid start state still works as before.
@@ -71,11 +71,11 @@ A valid start state still works as before.
 function createLight<S extends string>(
   states: S[],
   start: NoInfer<S>,
-): S {
-  return start;
+): void {
+  console.log(start);
 }
 
-console.log(createLight(["red", "green"], "green"));
+createLight(["red", "green"], "green");
 ```
 
 ```bash frame="terminal"
@@ -99,8 +99,11 @@ function pickColor<C extends string>(
   return allowed.find((color) => color === wanted) ?? fallback;
 }
 
-console.log(pickColor(["red", "blue"], "blue", "red"));
-console.log(pickColor(["red", "blue"], "teal", "red"));
+const first = pickColor(["red", "blue"], "blue", "red");
+const second = pickColor(["red", "blue"], "teal", "red");
+
+console.log(first);
+console.log(second);
 ```
 
 `wanted` is plain `string`, since any text may come in. `fallback` must be one of the allowed colours.
@@ -177,6 +180,7 @@ node ni_method.ts
 ## Common pitfalls
 
 - **Wrapping every occurrence.** If all uses of `T` are inside `NoInfer`, nothing is left to infer from and you get the constraint or `unknown`.
+- **Passing the result straight to `console.log`.** On TypeScript 5.4 to 5.9, the `any` parameter of `console.log` can feed inference when the function returns `S`, and the wrong value is accepted again. Assign the result to a `const` first.
 - **Using `NoInfer` to validate data.** It is a compile-time rule about your own code. It checks nothing at run time.
 - **Reaching for a second parameter.** `<S, D extends S>` also works, but `NoInfer<S>` states the intent directly.
 
@@ -222,13 +226,13 @@ function createMachine<S extends string>(machine: {
   return machine.next[machine.initial];
 }
 
-console.log(
-  createMachine({
-    states: ["on", "off"],
-    initial: "off",
-    next: { on: "off", off: "on" },
-  }),
-);
+const after = createMachine({
+  states: ["on", "off"],
+  initial: "off",
+  next: { on: "off", off: "on" },
+});
+
+console.log(after);
 ```
 
 ```text

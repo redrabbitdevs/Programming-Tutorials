@@ -113,7 +113,7 @@ const words = ["ccc", "a", "bb"];
 console.log(words.toSorted(byLength.compare));
 ```
 
-Because the annotation says `Comparer<string>`, `a` and `b` are typed as `string` without annotations.
+The `toSorted` method is typed from TypeScript <Since v="5.2" />. Because the annotation says `Comparer<string>`, `a` and `b` are typed as `string` without annotations.
 
 ```bash frame="terminal"
 node gt_interface.ts
@@ -194,6 +194,40 @@ node gt_default.ts
 ```text
 NEW 5.0
 ```
+
+## Construct signatures
+
+A class is also a value, and a function can receive it and call `new` on it. The type `new () => T` is a **construct signature**: "something `new` can call with no arguments, giving a `T`".
+
+```ts title="gt_construct.ts"
+class Draft {
+  status = "draft";
+}
+
+class Invoice {
+  status = "unpaid";
+}
+
+function create<T>(make: new () => T): T {
+  return new make();
+}
+
+console.log(create(Draft).status);
+console.log(create(Invoice).status);
+```
+
+`T` is inferred from the class you pass, so `create(Draft)` is a `Draft`. Factories and dependency injection are built this way.
+
+```bash frame="terminal"
+node gt_construct.ts
+```
+
+```text
+draft
+unpaid
+```
+
+When you have the class type and need the type of its objects, the built-in `InstanceType<typeof Draft>` gives `Draft`.
 
 ## Common pitfalls
 
@@ -297,6 +331,40 @@ console.log(flag);
 ```
 
 A default may refer to an earlier parameter.
+
+</Solution>
+
+</Exercise>
+
+<Exercise title="Build from a class">
+
+Write `build(Ctor, arg)` that constructs any class taking one string, and returns `InstanceType<C>`. Use a `Logger` class with a `prefix` property. Expected output: `app`.
+
+<Solution>
+
+```ts title="ex_construct.ts"
+class Logger {
+  readonly prefix: string;
+  constructor(prefix: string) {
+    this.prefix = prefix;
+  }
+}
+
+function build<C extends new (arg: string) => object>(
+  Ctor: C,
+  arg: string,
+): InstanceType<C> {
+  return new Ctor(arg) as InstanceType<C>;
+}
+
+console.log(build(Logger, "app").prefix);
+```
+
+```text
+app
+```
+
+`InstanceType<C>` reads the result of the construct signature. Inside the generic function TypeScript only knows `new` gives an `object`, hence the assertion.
 
 </Solution>
 
