@@ -22,7 +22,9 @@
 #        X.ts with a sibling X.tsfail is a deliberate type error: X.tsfail lists the
 #        expected error codes (e.g. TS2322) and tsc must report exactly those. A folder
 #        with a .compile marker (decorators) is built with its own tsconfig.json and the
-#        emitted JavaScript is run instead. See step 2d.
+#        emitted JavaScript is run instead. The .compile file lists, one per line, the
+#        .out files the folder must have. A folder with a .build marker (project
+#        references) is also built with tsc -b and its own configs. See step 2d.
 set -u -o pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -303,6 +305,8 @@ fi
 #     out of checks 1 and 2: tsc -p builds it into a temporary --outDir (this also
 #     type-checks it; any error fails), the folder's package.json is copied next to
 #     the output, and each X.ts with a sibling X.out runs as the emitted X.js.
+#  4. Build: a folder with a .build marker is copied to a temporary directory and
+#     built with tsc -b, so its own tsconfig files and references are checked.
 TSC_BIN="${TSC:-$ROOT/tools/ts/node_modules/.bin/tsc}"
 step "ts examples: type-check with tsc, then run examples/typescript/**/*.ts (TSC=$TSC_BIN)"
 TS_RUN=0; TS_BAD=0; TS_CMP=0; TS_CHK=0; TS_FAIL=0
@@ -383,6 +387,10 @@ if [ -d "$TS_ROOT" ] && [ -n "$(find "$TS_ROOT" -name '*.ts' -type f -not -path 
       TS_BAD=$((TS_BAD + 1)); rm -rf "$out_dir"; continue
     fi
     echo "  ok   $rel (tsc build)"
+    while read -r want_out || [ -n "$want_out" ]; do
+      [ -z "$want_out" ] || [ -f "$d/$want_out" ] && continue
+      echo "  FAIL $rel (missing $want_out, listed in .compile)"; TS_BAD=$((TS_BAD + 1))
+    done <"$marker"
     [ -f "$d/package.json" ] && cp "$d/package.json" "$out_dir/"
     for f in "$d"/*.ts; do
       expected="${f%.ts}.out"; [ -f "$expected" ] || continue
@@ -401,6 +409,18 @@ if [ -d "$TS_ROOT" ] && [ -n "$(find "$TS_ROOT" -name '*.ts' -type f -not -path 
     done
     rm -rf "$out_dir"
   done < <(find "$TS_ROOT" -name .compile -type f -not -path '*/node_modules/*' -print0 | sort -z)
+  # Build folders: project references and per-platform configs, checked by tsc -b.
+  while IFS= read -r -d '' marker; do
+    d="$(dirname "$marker")"; rel="${d#"$ROOT"/}"
+    build_dir="$(mktemp -d)"
+    TS_CHK=$((TS_CHK + 1))
+    cp -R "$d/." "$build_dir/"
+    rm -rf "$build_dir/node_modules" "$build_dir/dist"
+    ln -s "$ROOT/tools/ts/node_modules" "$build_dir/node_modules"
+    if out="$(cd "$build_dir" && "$TSC_BIN" -b --pretty false 2>&1)"; then echo "  ok   $rel (tsc -b)"
+    else echo "  FAIL $rel (tsc -b)"; printf '%s\n' "$out" | head -20 | sed 's/^/       /'; TS_BAD=$((TS_BAD + 1)); fi
+    rm -rf "$build_dir"
+  done < <(find "$TS_ROOT" -name .build -type f -not -path '*/node_modules/*' -print0 | sort -z)
   rm -f "$TS_ERR"
 fi
 if [ $TS_BAD -eq 0 ]; then pass "ts examples: $TS_CHK folders type-checked, $TS_FAIL expected type errors, $TS_RUN run, $TS_CMP compared to .out"; else fail "ts examples: $TS_BAD problems"; fi

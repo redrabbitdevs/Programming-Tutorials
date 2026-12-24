@@ -9,8 +9,8 @@ minVersion: "5.0"
 objectives:
   - Add a type-check job that fails on any error
   - Pin the TypeScript version and explain why a range is risky
-  - Cache `.tsbuildinfo` to make repeated checks faster
-  - Turn `tsc` output into review annotations and summaries
+  - Cache `.tsbuildinfo` in CI to make repeated checks faster
+  - Turn `tsc` output into review annotations
 estimatedMinutes: 35
 fundamentals: []
 ---
@@ -38,20 +38,24 @@ For a project with [references](../project-references/), use `tsc -b` instead; i
 
 ## Failing the build
 
-A CI step fails when its command exits with a non-zero code. `tsc` uses three:
+A CI step fails when its command exits with a non-zero code. For `tsc`, 0 means success and anything else means failure, so `npm run check` fails the job on any type error, with no extra flags.
 
-| Exit code | Meaning |
-|---|---|
-| 0 | no errors |
-| 1 | errors, nothing written (with `--noEmit`, or `noEmitOnError`) |
-| 2 | errors, but output was written anyway |
+Do not depend on the particular non-zero number. It differs between versions: for a type error with `--noEmit`, TypeScript 7.0 exits with 1, while 5.x, 6.0 and 7.1 exit with 2. The number also does not tell you whether JavaScript was written. That is decided by the options: `noEmit` writes nothing, `noEmitOnError` writes nothing when there are errors, and without either, `tsc` emits files even from code that does not type-check.
 
-So `npm run check` fails the job on any type error, with no extra flags. Here it runs with output piped, as in CI:
+To try the check, add a file with a mistake, next to the `tsconfig.json` shown under "Cache incremental state" below:
+
+```ts title="src/b.ts"
+export const b: string = 1;
+```
+
+Here it runs with output piped, as in CI:
 
 ```bash frame="terminal"
 npm run check
 echo "exit code: $?"
 ```
+
+With TypeScript 7.0.2:
 
 ```text
 > check
@@ -61,7 +65,7 @@ src/b.ts(1,14): error TS2322: Type 'number' is not assignable to type 'string'.
 exit code: 1
 ```
 
-Exit code 2 is the trap: a build script that ignores it ships JavaScript from code that does not type-check. Set `noEmitOnError` for release builds, as in [emitting JavaScript](../../intermediate/build-and-emit/).
+A build script that ignores the exit code ships JavaScript from code that does not type-check. Set `noEmitOnError` for release builds, as in [emitting JavaScript](../../intermediate/build-and-emit/).
 
 ## The workflow
 
@@ -114,7 +118,20 @@ npm install -D -E typescript@7.0.2
 }
 ```
 
-Measured on a generated project with 600 files, using `--extendedDiagnostics`, the first check took 0.27 s, and the second, with nothing changed, 0.07 s, with a check time of zero. TypeScript 7 is fast enough that small projects gain little; large ones gain more. On GitHub, store `.cache/` with the `actions/cache` action, keyed on the lock file and `tsconfig.json`, so a compiler or config change starts fresh. Add `.cache/` to `.gitignore`.
+Measured on a generated project with 600 files, using `--extendedDiagnostics`, the first check took 0.27 s, and the second, with nothing changed, 0.07 s, with a check time of zero. TypeScript 7 is fast enough that small projects gain little; large ones gain more. Add `.cache/` to `.gitignore`.
+
+On GitHub, keep `.cache/` between runs with the `actions/cache` action, in a step before the check:
+
+```yaml title=".github/workflows/check.yml (cache step)"
+      - uses: actions/cache@v6
+        with:
+          path: .cache
+          key: tsc-${{ hashFiles('package-lock.json', 'tsconfig.json') }}-${{ github.sha }}
+          restore-keys: |
+            tsc-${{ hashFiles('package-lock.json', 'tsconfig.json') }}-
+```
+
+A saved cache entry is never overwritten. If the key held only the two file hashes, every run would restore the first `.tsbuildinfo` ever saved and never store a newer one. With the commit SHA at the end, each new commit saves its own entry, and `restore-keys` starts it from the most recent one with the same lock file and `tsconfig.json`. A compiler or config change starts fresh.
 
 TypeScript 7 also checks files in parallel. `--checkers` <Since v="7.0" /> sets how many checkers it runs per project, and `--singleThreaded` turns parallelism off, which helps when comparing timings on shared CI machines.
 
@@ -131,13 +148,51 @@ A failing job shows its log, but reviewers look at the diff. GitHub turns lines 
 
 ## Exercises
 
-All three are small Node scripts, the kind a CI step runs. They read the sample output in `tsc-output.txt`:
+The first is a workflow file. The other two are small Node scripts, the kind a CI step runs. The annotation script reads the sample output in `tsc-output.txt`:
 
 ```text
 src/cart.ts(12,7): error TS2322: Type 'string' is not assignable to type 'number'.
 src/cart.ts(30,15): error TS2339: Property 'totl' does not exist on type 'Cart'.
 src/api/client.ts(4,10): error TS2305: Module '"./types.ts"' has no exported member 'Order'.
 ```
+
+<Exercise title="Write the workflow">
+
+Write `.github/workflows/types.yml`, with one job that only type-checks a project that uses the `tsconfig.json` above. It must run on pull requests and on pushes to `main`, install from the lock file, print the compiler version, restore and save `.cache/`, and fail on any type error. Expected result: the job passes on a clean commit and fails at the check step when `src/b.ts` is added.
+
+<Solution>
+
+```yaml title=".github/workflows/types.yml"
+name: types
+on:
+  push:
+    branches: [main]
+  pull_request:
+jobs:
+  types:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 26
+          cache: npm
+      - run: npm ci
+      - run: npx tsc -v
+      - uses: actions/cache@v6
+        with:
+          path: .cache
+          key: tsc-${{ hashFiles('package-lock.json', 'tsconfig.json') }}-${{ github.sha }}
+          restore-keys: |
+            tsc-${{ hashFiles('package-lock.json', 'tsconfig.json') }}-
+      - run: npm run check
+```
+
+The cache step comes before the check, so the old `.tsbuildinfo` is there when `tsc` starts. The action saves the folder at the end of a successful job.
+
+</Solution>
+
+</Exercise>
 
 <Exercise title="Annotations">
 
@@ -180,57 +235,6 @@ node ex_ci_annotate.ts < tsc-output.txt
 ```
 
 In a workflow: `npx tsc --noEmit --pretty false | node ex_ci_annotate.ts`. A pipe takes the exit code of its last command, so add `set -o pipefail` to the step, or the job passes.
-
-</Solution>
-
-</Exercise>
-
-<Exercise title="A summary table">
-
-Write `ex_ci_summary.ts`, which prints a Markdown table of error counts per file, in the order the files first appear, and then the distinct error codes, sorted. Expected output for the sample: rows `| src/cart.ts | 2 |` and `| src/api/client.ts | 1 |`, then `codes: TS2305, TS2322, TS2339`.
-
-<Solution>
-
-One helper counts by either capture group; `1 | 2` restricts the argument to the two groups the pattern has:
-
-```ts title="ex_ci_summary.ts"
-import { text } from "node:stream/consumers";
-
-const pattern = /^(.+)\(\d+,\d+\): error (TS\d+):/;
-
-function countBy(output: string, group: 1 | 2): Map<string, number> {
-  const counts = new Map<string, number>();
-  for (const entry of output.split("\n")) {
-    const key = pattern.exec(entry)?.[group];
-    if (key) counts.set(key, (counts.get(key) ?? 0) + 1);
-  }
-  return counts;
-}
-
-const output = await text(process.stdin);
-console.log("| file | errors |\n|---|---|");
-for (const [file, count] of countBy(output, 1)) {
-  console.log(`| ${file} | ${count} |`);
-}
-console.log(`\ncodes: ${[...countBy(output, 2).keys()].sort().join(", ")}`);
-```
-
-Run it with the sample:
-
-```bash frame="terminal"
-node ex_ci_summary.ts < tsc-output.txt
-```
-
-```text
-| file | errors |
-|---|---|
-| src/cart.ts | 2 |
-| src/api/client.ts | 1 |
-
-codes: TS2305, TS2322, TS2339
-```
-
-On GitHub, append the output to the file named by `$GITHUB_STEP_SUMMARY`, and it appears on the run's summary page.
 
 </Solution>
 
@@ -295,9 +299,9 @@ range  esbuild ~0.28.2
 ## Summary
 
 - Run `tsc --noEmit` (or `tsc -b`) in CI on every change; any non-zero exit fails the job.
-- Exit code 2 means "errors, but files written"; use `noEmitOnError` for release builds.
+- The non-zero number varies between versions; `noEmit` and `noEmitOnError` decide whether files are written.
 - Pin `typescript` and `@types/node` to exact versions and upgrade them on purpose.
-- `incremental` with a named `tsBuildInfoFile` lets CI cache the check's state.
-- `--pretty false` output is easy to turn into annotations and summaries.
+- `incremental` with a named `tsBuildInfoFile` lets CI cache the check's state, under a key that changes with each commit.
+- `--pretty false` output is easy to turn into annotations.
 
 Next: the project that combines the advanced level.
