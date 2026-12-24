@@ -235,13 +235,41 @@ va_annotate_bad.ts(1,18): error TS2636: Type 'Source<super-T>' is not assignable
     Type 'super-T' is not assignable to type 'sub-T'.
 ```
 
-An annotation never changes how a type behaves in a structural comparison, so it cannot fix a loose method. Write one only when it matches what the members already do: to document intent, to confirm a variance while debugging, or, rarely, to save the compiler work on a type a profiler showed to be slow ([variance annotations](https://www.typescriptlang.org/docs/handbook/2/generics.html#variance-annotations)). Most code never needs them.
+An annotation is used when two instantiations of the same type are compared, so `in T` there rejects what method syntax would accept. It does not change structural comparison, for example against an object type written out by hand:
+
+```ts title="va_sink.ts"
+type Animal = { name: string };
+type Dog = Animal & { bark(): string };
+
+interface Sink<in T> {
+  send(value: T): void;
+}
+
+const dogSink: Sink<Dog> = { send: (dog) => console.log(dog.bark()) };
+const sink: Sink<Animal> = dogSink;
+
+const byHand: { send(value: Animal): void } = dogSink;
+```
+
+`send` is a method, so without `in` both assignments would be accepted. With it, only the second one is:
+
+```bash frame="terminal"
+npx tsc --noEmit --ignoreConfig --pretty false va_sink.ts
+```
+
+```text
+va_sink.ts(9,7): error TS2322: Type 'Sink<Dog>' is not assignable to type 'Sink<Animal>'.
+  Type 'Animal' is not assignable to type 'Dog'.
+    Property 'bark' is missing in type 'Animal' but required in type '{ bark(): string; }'.
+```
+
+Write an annotation only when it matches what the members already do: to document intent, to confirm a variance while debugging, or, rarely, to save the compiler work on a type a profiler showed to be slow ([variance annotations](https://www.typescriptlang.org/docs/handbook/2/generics.html#variance-annotations)). Most code never needs them.
 
 ## Common pitfalls
 
 - **Assuming every assignment that compiles is safe.** Mutable arrays and method parameters are checked loosely.
 - **Declaring callbacks as methods.** `onSave(e: SaveEvent): void` in an interface accepts handlers that need more than `SaveEvent`. Write `onSave: (e: SaveEvent) => void`.
-- **Annotating to change behaviour.** An annotation that disagrees with the members fails with TS2636, and a stricter one does not make method syntax strict. Fix the members instead.
+- **Relying on an annotation to make methods strict.** `in` applies when `Sink<Dog>` is compared with `Sink<Animal>`, not when it is compared with a hand-written object type. An annotation that disagrees with the members fails with TS2636.
 
 ## Exercises
 
@@ -344,6 +372,8 @@ Rex Rex
 
 With both members written as properties, `T` is read by `take` and written by `put`, so `Shelf` is **invariant**: only a `Shelf<Dog>` fits a `Shelf<Dog>`.
 
+A second solution keeps the method syntax and writes `interface Shelf<in out T>`: the annotation also rejects the assignment to `Shelf<Animal>`, but not one to a hand-written object type with a `put(value: Animal): void` method.
+
 </Solution>
 
 </Exercise>
@@ -353,6 +383,6 @@ With both members written as properties, `T` is read by `take` and written by `p
 - Covariant: follows the subtype direction; safe for values you only read.
 - Contravariant: flips it; function parameters under `strictFunctionTypes`.
 - Mutable arrays and method-syntax parameters are checked loosely. Use `readonly` arrays and property-syntax callbacks.
-- `out T`, `in T` and `in out T` state variance and are checked, but they do not change structural checks. Write them rarely.
+- `out T`, `in T` and `in out T` state variance and are checked. They apply between instantiations of the same type, not to structural comparisons. Write them rarely.
 
 Next: branded types, which make two types with the same shape incompatible on purpose.

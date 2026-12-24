@@ -87,7 +87,7 @@ What each new line says:
 
 Keep logic out of components where you can. This file has no JSX and no DOM, so Node runs it, and tests can use it without a browser:
 
-```ts title="tally.ts"
+```ts title="src/tally.ts"
 export type Tally = Readonly<Record<string, number>>;
 
 export function vote(tally: Tally, option: string): Tally {
@@ -103,7 +103,7 @@ export function leader(tally: Tally): string | undefined {
 
 A quick check with Node:
 
-```ts title="tally_demo.ts"
+```ts title="src/tally_demo.ts"
 import { leader, vote, type Tally } from "./tally.ts";
 
 let tally: Tally = {};
@@ -117,9 +117,21 @@ console.log(tally, leader(tally));
 { tea: 1, coffee: 2 } coffee
 ```
 
+## JSX and components in brief
+
+This course does not teach React. These are the few ideas the poll and the exercises use.
+
+**JSX** is HTML-like syntax inside TypeScript, allowed in `.tsx` files. `<p>Hi</p>` is an expression whose value describes an element; it does not touch the page by itself. Braces put a JavaScript value inside it, in text as `<p>{name}</p>` or in an attribute as `key={id}`.
+
+A **component** is a function whose name starts with a capital letter and which returns JSX. It is used like a tag, `<Greeting name="Ada" />`, and the attributes arrive as one object, its **props**.
+
+To show a list, `map` an array to elements. Each needs a `key` attribute that is unique among its siblings, so React can tell them apart when the list changes.
+
+**State** is data a component keeps between renders. `useState(initial)` returns a pair: the current value, and a setter. Calling the setter with a new value makes React run the component again.
+
 ## A typed component
 
-A React component is a function from props to JSX, so its props are typed like any parameter:
+A component's props are typed like any parameter:
 
 ```tsx title="src/Poll.tsx"
 import { useState } from "react";
@@ -189,7 +201,7 @@ Run `vite build` alone and a type error ships. The editor shows errors as you ty
 
 Vite exposes variables whose names start with `VITE_` as `import.meta.env.VITE_...`. The `vite/client` types declare `ImportMetaEnv` with an index signature, so every such variable is `any`. Declare yours by [merging](../declaration-merging/) into that interface, in a script `.d.ts` file under `src/`:
 
-```ts title="vite-env.d.ts"
+```ts title="src/vite-env.d.ts"
 interface ImportMetaEnv {
   readonly VITE_API_URL: string;
 }
@@ -246,9 +258,10 @@ export function checkAll(form: HTMLFormElement): number {
 }
 ```
 
-With TypeScript 5.9 installed as `typescript@5.9`:
+The `tally` folder has a `tsconfig.json`, which `tsc` 6.0 and later refuse to combine with a file name (TS5112), and packages whose types add unrelated errors on 5.9. So copy `checkall.ts` into an empty folder outside the project, and install TypeScript 5.9 there:
 
 ```bash frame="terminal"
+npm install -D typescript@5.9
 npx tsc --noEmit --pretty false --lib es2023,dom --target es2023 checkall.ts
 ```
 
@@ -287,7 +300,15 @@ export function Results({ tally }: ResultsProps) {
 }
 ```
 
-The two misuses:
+To try the two misuses, add this file to `src/` and run `npm run check`:
+
+```tsx title="src/use-results.tsx"
+import { Results } from "./Results.tsx";
+
+export const ok = <Results tally={{ tea: 2, coffee: 5 }} />;
+export const missing = <Results />;
+export const wrong = <Results tally={{ tea: "2" }} />;
+```
 
 ```text
 src/use-results.tsx(4,25): error TS2741: Property 'tally' is missing in type '{}' but required in type 'ResultsProps'.

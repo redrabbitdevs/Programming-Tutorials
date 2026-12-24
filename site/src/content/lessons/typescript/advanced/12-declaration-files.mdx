@@ -101,6 +101,8 @@ ds_wrong.ts(4,20): error TS2345: Argument of type 'string[]' is not assignable t
   Type 'string' is not assignable to type 'number'.
 ```
 
+Delete `ds_wrong.ts` when you have seen the error, or every later check of this folder reports it again.
+
 Node runs it anyway and prints `456`: the middle values `"9"` and `"12"` are joined into `"912"`, then halved.
 
 ## Classes, overloads and exported types
@@ -283,6 +285,50 @@ ds_cjs.ts(3,13): error TS2349: This expression is not callable.
   Type 'typeof import("/home/you/decl/greet")' has no call signatures.
 ```
 
+## Files that are not JavaScript
+
+Bundlers let you import images and other assets. A **wildcard module** declaration, in a script `.d.ts` file, types every import that matches the pattern:
+
+```ts title="assets.d.ts"
+declare module "*.svg" {
+  const url: string;
+  export default url;
+}
+```
+
+Now `import logo from "./logo.svg"` type-checks, and `logo` is a `string`. The declaration does not make the import work: the bundler has to handle it, and Node cannot.
+
+## Pulling in another package's types
+
+A comment on a line that starts with `/// <reference types="..." />` adds a package's global declarations to the program. Vite projects usually start their `vite-env.d.ts` with it:
+
+```ts
+/// <reference types="vite/client" />
+```
+
+It does the same job as listing the package in `types` in `tsconfig.json`, but travels with the file. The comment must come before any statement, or it is an ordinary comment.
+
+## Do's and don'ts
+
+The Handbook's [advice for declaration files](https://www.typescriptlang.org/docs/handbook/declaration-files/do-s-and-don-ts.html) comes down to a few habits:
+
+- Write `string`, `number`, `boolean` and `object`, never `String`, `Number`, `Boolean` or `Object`, which describe wrapper objects.
+- Type a callback whose result is ignored as returning `void`, not `any`, so nobody can use the value by accident.
+- Put the most specific overload first. The first one that matches wins:
+
+```ts title="order.ts"
+declare function parse(value: unknown): unknown;
+declare function parse(value: string): number;
+
+const size: number = parse("3");
+```
+
+```text
+order.ts(4,7): error TS2322: Type 'unknown' is not assignable to type 'number'.
+```
+
+Swapping the two `declare` lines fixes it. If overloads differ only in trailing parameters, use one signature with optional parameters.
+
 ## Common pitfalls
 
 - **Declarations that lie.** Nothing checks a `.d.ts` against the JavaScript it describes. If `stats.d.ts` said `median` returns `string`, every caller would believe it. Write the declarations from the code, and test the code.
@@ -438,6 +484,8 @@ console.log(countWords("  types are a promise  "));
 - A class with private fields is declared with `#private;`, which keeps it nominal.
 - A script `.d.ts` declares globals; a module uses `declare global`, with `var` for variables.
 - `export =` describes a CommonJS module whose `module.exports` is one value.
+- `declare module "*.svg"` types asset imports, and `/// <reference types="..." />` adds a package's global types.
+- In declarations, use primitive type names, `void` callbacks, and specific overloads first.
 - Declarations are trusted, not checked against the JavaScript.
 
 Next: merging declarations and adding to types you do not own.

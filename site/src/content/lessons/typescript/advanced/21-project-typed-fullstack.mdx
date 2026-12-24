@@ -70,7 +70,56 @@ Each project then adds its platform. The server adds Node's types:
 }
 ```
 
-The client adds `"lib": ["es2023", "dom"]` instead, and the tests add `"types": ["node"]` and reference both `shared` and `server`. `shared/tsconfig.json` adds nothing but `rootDir` and `outDir`. The root `tsconfig.json` lists the four projects with `"files": []`.
+`shared` adds nothing but its folders:
+
+```json title="lnk/shared/tsconfig.json"
+{
+  "extends": "../tsconfig.base.json",
+  "compilerOptions": { "rootDir": ".", "outDir": "../dist/shared" }
+}
+```
+
+The client adds the browser's library instead of Node's types:
+
+```json title="lnk/client/tsconfig.json"
+{
+  "extends": "../tsconfig.base.json",
+  "compilerOptions": {
+    "rootDir": ".",
+    "outDir": "../dist/client",
+    "lib": ["es2023", "dom"]
+  },
+  "references": [{ "path": "../shared" }]
+}
+```
+
+The tests use Node's types and reference both `shared` and `server`:
+
+```json title="lnk/test/tsconfig.json"
+{
+  "extends": "../tsconfig.base.json",
+  "compilerOptions": {
+    "rootDir": ".",
+    "outDir": "../dist/test",
+    "types": ["node"]
+  },
+  "references": [{ "path": "../shared" }, { "path": "../server" }]
+}
+```
+
+The root file has no sources of its own and lists the four projects:
+
+```json title="lnk/tsconfig.json"
+{
+  "files": [],
+  "references": [
+    { "path": "shared" },
+    { "path": "server" },
+    { "path": "client" },
+    { "path": "test" }
+  ]
+}
+```
 
 So a stray platform import in `shared/` is a compile error. This file tries both:
 
@@ -362,11 +411,42 @@ export function createApp(store: Store, options: Options = {}): Server {
 }
 ```
 
-`server/main.ts` is the JavaScript entry point with `.ts` imports: it reads `PORT` and calls `listen`.
+The entry point reads `PORT` and calls `listen`:
+
+```ts title="lnk/server/main.ts"
+import { createApp } from "./http.ts";
+import { createStore } from "./store.ts";
+
+const port = Number(process.env.PORT ?? 3000);
+createApp(createStore()).listen(port, () => {
+  console.log(`Link shortener on http://localhost:${port}/`);
+});
+```
 
 ## The browser client
 
-The page is the JavaScript lesson's, with one change: it loads `/client/client.js`. The client imports the shared modules with `.ts` paths, which `tsc` rewrites to the `/shared/*.js` files the server serves. Narrowing the two elements once at the top keeps the arrow function below free of `null` checks, because `const` narrowing carries into closures created afterwards:
+The page is the JavaScript lesson's, with one change: it loads `/client/client.js`:
+
+```html title="lnk/public/index.html"
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Link shortener</title>
+    <script type="module" src="/client/client.js"></script>
+  </head>
+  <body>
+    <h1>Shorten a link</h1>
+    <form id="shorten">
+      <input name="url" type="url" required placeholder="https://…" />
+      <button>Shorten</button>
+    </form>
+    <p id="result" aria-live="polite"></p>
+  </body>
+</html>
+```
+
+The client imports the shared modules with `.ts` paths, which `tsc` rewrites to the `/shared/*.js` files the server serves. Narrowing the two elements once at the top keeps the arrow function below free of `null` checks, because `const` narrowing carries into closures created afterwards:
 
 ```ts title="lnk/client/client.ts"
 import { parseLink, type CreateLink } from "../shared/api.ts";
@@ -497,7 +577,7 @@ A path that is not a valid short code never reaches the store:
 The tests run from the sources:
 
 ```bash frame="terminal"
-node --test --test-reporter=spec test/
+node --test --test-reporter=spec "test/**/*.test.ts"
 ```
 
 ```text
@@ -513,7 +593,7 @@ node --test --test-reporter=spec test/
 ℹ fail 0
 ```
 
-(Durations and the zero counters are trimmed.)
+(Durations and the zero counters are trimmed.) The quotes make Node, not the shell, expand the pattern. Node 22 and 24 do not accept a folder name here.
 
 ## Build, run and check
 
@@ -528,7 +608,7 @@ The scripts:
   "scripts": {
     "build": "tsc -b",
     "start": "node dist/server/main.js",
-    "test": "node --test test/"
+    "test": "node --test \"test/**/*.test.ts\""
   },
   "devDependencies": {
     "@types/node": "26.6.6",

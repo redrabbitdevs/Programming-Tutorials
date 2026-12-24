@@ -4,9 +4,13 @@ function Activatable<Base extends Constructor<{ id: string }>>(base: Base) {
   return class extends base {
     active = false;
 
-    activate(): string {
+    activate(): this {
       this.active = true;
-      return `${this.id} is active`;
+      return this;
+    }
+
+    status(): string {
+      return `${this.id} ${this.active ? "active" : "inactive"}`;
     }
   };
 }
@@ -16,4 +20,5 @@ class Account {
 }
 
 const account = new (Activatable(Account))();
-console.log(account.active, account.activate(), account.active);
+console.log(account.status());
+console.log(account.activate().status());
