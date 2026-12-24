@@ -1,0 +1,309 @@
+---
+language: typescript
+level: advanced
+module: Compiling, bundling and shipping
+order: 19
+title: TypeScript with bundlers
+description: Configure TypeScript for a browser app built with Vite, write typed React components in .tsx files, type DOM code and import.meta.env, and keep the type check in the build.
+minVersion: "6.0"
+objectives:
+  - "Configure `module: preserve`, `noEmit` and `lib: [\"dom\"]` for a bundled app"
+  - "Write typed `.tsx` components with `jsx: react-jsx`"
+  - Type DOM lookups and `import.meta.env`
+  - Add `tsc --noEmit` to the build, since the bundler does not check types
+estimatedMinutes: 45
+fundamentals: []
+---
+
+In a browser app, a **bundler** turns your TypeScript, JSX and imports into files a browser can load ([JavaScript bundlers](../../../javascript/advanced/bundlers/) explains why and how). The bundler removes types without checking them, as in [the previous lesson](../strip-vs-compile/), so `tsc` has one job left: checking. This lesson builds a small poll with Vite 8.4.5, React 19 and TypeScript 7.0.2.
+
+## The project
+
+```text
+tally/
+  package.json
+  tsconfig.json
+  index.html
+  src/tally.ts      the logic, plain TypeScript
+  src/Poll.tsx      a React component
+  src/main.tsx      mounts it in the page
+```
+
+The `package.json` pins the versions and defines the scripts:
+
+```json title="package.json"
+{
+  "name": "tally",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "check": "tsc --noEmit",
+    "build": "tsc --noEmit && vite build"
+  },
+  "dependencies": {
+    "react": "19.3.1",
+    "react-dom": "19.3.1"
+  },
+  "devDependencies": {
+    "@types/react": "19.3.4",
+    "@types/react-dom": "19.3.0",
+    "typescript": "7.0.2",
+    "vite": "8.4.5"
+  }
+}
+```
+
+`build` runs the check first. If `tsc` finds an error, `&&` stops before `vite build`, so a broken app is never built.
+
+## tsconfig.json for a bundler
+
+```json title="tsconfig.json"
+{
+  "compilerOptions": {
+    "target": "es2023",
+    "lib": ["es2023", "dom"],
+    "module": "preserve",
+    "noEmit": true,
+    "allowImportingTsExtensions": true,
+    "verbatimModuleSyntax": true,
+    "jsx": "react-jsx",
+    "strict": true,
+    "types": ["vite/client"]
+  },
+  "include": ["src"]
+}
+```
+
+What each new line says:
+
+- **`module: "preserve"`**, added in TypeScript 5.4, leaves imports and exports as written, for the bundler to handle. It implies `moduleResolution: "bundler"`, which resolves packages through `exports` like Node does, but also allows imports without a file extension, as bundlers do.
+- **`noEmit`** because Vite writes the output. That also permits `allowImportingTsExtensions`, so imports can name `.tsx` files.
+- **`lib`** adds the browser's types, such as `document` and `HTMLElement`, which a Node project leaves out. Since TypeScript 6.0, `dom` includes `dom.iterable`, so `for...of` over a `NodeList` type-checks. On 5.x, add `"dom.iterable"` to the list.
+- **`jsx: "react-jsx"`** checks JSX against React's types and, when emitting, would call `react/jsx-runtime`.
+- **`types: ["vite/client"]`** adds Vite's global types, for `import.meta.env` and asset imports.
+
+## The logic
+
+Keep logic out of components where you can. This file has no JSX and no DOM, so Node runs it, and tests can use it without a browser:
+
+```ts title="tally.ts"
+export type Tally = Readonly<Record<string, number>>;
+
+export function vote(tally: Tally, option: string): Tally {
+  return { ...tally, [option]: (tally[option] ?? 0) + 1 };
+}
+
+export function leader(tally: Tally): string | undefined {
+  const entries = Object.entries(tally);
+  entries.sort(([, a], [, b]) => b - a);
+  return entries[0]?.[0];
+}
+```
+
+A quick check with Node:
+
+```ts title="tally_demo.ts"
+import { leader, vote, type Tally } from "./tally.ts";
+
+let tally: Tally = {};
+for (const option of ["tea", "coffee", "coffee"]) {
+  tally = vote(tally, option);
+}
+console.log(tally, leader(tally));
+```
+
+```text
+{ tea: 1, coffee: 2 } coffee
+```
+
+## A typed component
+
+A React component is a function from props to JSX, so its props are typed like any parameter:
+
+```tsx title="src/Poll.tsx"
+import { useState } from "react";
+import { leader, vote, type Tally } from "./tally.ts";
+
+type PollProps = { question: string; options: readonly string[] };
+
+export function Poll({ question, options }: PollProps) {
+  const [tally, setTally] = useState<Tally>({});
+  return (
+    <section>
+      <h2>{question}</h2>
+      {options.map((option) => (
+        <button key={option} onClick={() => setTally(vote(tally, option))}>
+          {option} ({tally[option] ?? 0})
+        </button>
+      ))}
+      <p>Leading: {leader(tally) ?? "nobody yet"}</p>
+    </section>
+  );
+}
+```
+
+`useState<Tally>({})` names the state type; without it, the state is typed `{}`, and `tally[option]` is TS7053, because `{}` has no index signature. The click handler's event is typed by React, so `onClick={(event) => ...}` gets a `MouseEvent` without an annotation. Using `<Poll />` without `question`, or with `options={[1, 2]}`, is a type error at the call site.
+
+The entry point finds the root element. `querySelector("#root")` returns `Element | null`, so the code must handle `null` before using it:
+
+```tsx title="src/main.tsx"
+import { createRoot } from "react-dom/client";
+import { Poll } from "./Poll.tsx";
+
+const root = document.querySelector("#root");
+if (!root) throw new Error("missing #root element");
+
+createRoot(root).render(
+  <Poll question="Tea or coffee?" options={["tea", "coffee"]} />,
+);
+```
+
+`index.html` loads it with `<script type="module" src="/src/main.tsx">`. Vite transforms `.tsx` files when the browser asks for them during `npm run dev`, and bundles them in `npm run build`. Node cannot run them at all: `node src/main.tsx` fails with `ERR_UNKNOWN_FILE_EXTENSION`.
+
+## Building
+
+```bash frame="terminal"
+npm install
+npm run build
+```
+
+```text
+> build
+> tsc --noEmit && vite build
+
+vite v8.4.5 building client environment for production...
+transforming...
+✓ 16 modules transformed.
+rendering chunks...
+computing gzip size...
+dist/index.html                  0.23 kB │ gzip:  0.18 kB
+dist/assets/index-CLot7ReY.js  218.99 kB │ gzip: 68.41 kB
+
+✓ built in 100ms
+```
+
+Run `vite build` alone and a type error ships. The editor shows errors as you type; the `check` script and CI make sure nobody skips them.
+
+## Environment variables: import.meta.env
+
+Vite exposes variables whose names start with `VITE_` as `import.meta.env.VITE_...`. The `vite/client` types declare `ImportMetaEnv` with an index signature, so every such variable is `any`. Declare yours by [merging](../declaration-merging/) into that interface, in a script `.d.ts` file under `src/`:
+
+```ts title="vite-env.d.ts"
+interface ImportMetaEnv {
+  readonly VITE_API_URL: string;
+}
+```
+
+Now `import.meta.env.VITE_API_URL` is a `string`, and assigning it to a `number` is TS2322. As with `process.env`, this is a promise about the build's environment; set the variable in `.env` files that are checked in or required by CI.
+
+## Common pitfalls
+
+- **Building without checking.** Vite does not type-check. Keep `tsc --noEmit` in `build` and in CI.
+- **Using `nodenext` for browser code.** It demands file extensions and Node's rules. For bundled code, `preserve` (or `esnext` with `moduleResolution: "bundler"`) matches what the bundler does.
+- **Mixing browser and Node code in one project.** With `dom` and `@types/node` together, `setTimeout` and other globals get the wrong types on one side. Split them into projects with [references](../project-references/), as Vite's own templates do.
+- **Trusting `querySelector` generics.** `querySelector<HTMLInputElement>("#name")` is an assertion: nothing checks that the element really is an input. Check with `instanceof` when it matters.
+
+## Exercises
+
+All three are part of the `tally` project and pass `npm run check`. They need a browser to run.
+
+<Exercise title="A character counter">
+
+Write `showLength(input, output)` for a `<textarea>` and any element: on every `input` event, set the output's text to `"<length> / <maxLength>"`. Find both elements with `querySelector` and call it only when both exist. Expected result: `tsc --noEmit` reports nothing, with no `as` and no `!`.
+
+<Solution>
+
+`querySelector("textarea")` is typed `HTMLTextAreaElement | null` from the tag name alone; `querySelector("#count")` is `Element | null`. The `if` narrows both:
+
+```ts title="counter.ts"
+export function showLength(input: HTMLTextAreaElement, output: Element): void {
+  input.addEventListener("input", () => {
+    output.textContent = `${input.value.length} / ${input.maxLength}`;
+  });
+}
+
+const input = document.querySelector("textarea");
+const output = document.querySelector("#count");
+if (input && output) showLength(input, output);
+```
+
+</Solution>
+
+</Exercise>
+
+<Exercise title="Iterate a NodeList">
+
+Write `checkAll(form)`, which ticks every checkbox in a form with a `for...of` loop and returns how many there were. Then type-check the file with TypeScript 5.9 and `--lib es2023,dom`. Expected result: it passes on 6.0 and later; 5.9 reports TS2488.
+
+<Solution>
+
+```ts title="checkall.ts"
+export function checkAll(form: HTMLFormElement): number {
+  const boxes = form.querySelectorAll<HTMLInputElement>("[type=checkbox]");
+  for (const box of boxes) box.checked = true;
+  return boxes.length;
+}
+```
+
+With TypeScript 5.9 installed as `typescript@5.9`:
+
+```bash frame="terminal"
+npx tsc --noEmit --pretty false --lib es2023,dom --target es2023 checkall.ts
+```
+
+```text
+checkall.ts(3,21): error TS2488: Type 'NodeListOf<HTMLInputElement>' must have a '[Symbol.iterator]()' method that returns an iterator.
+```
+
+Adding `"dom.iterable"` to `lib` fixes it on 5.x.
+
+</Solution>
+
+</Exercise>
+
+<Exercise title="A results component">
+
+Write a `Results` component that takes a `tally: Tally` prop and renders an ordered list of `option: count`, highest first. Expected result: `<Results tally={{ tea: 2, coffee: 5 }} />` type-checks; `<Results />` reports TS2741, and `<Results tally={{ tea: "2" }} />` reports TS2322.
+
+<Solution>
+
+```tsx title="src/Results.tsx"
+import type { Tally } from "./tally.ts";
+
+type ResultsProps = { tally: Tally };
+
+export function Results({ tally }: ResultsProps) {
+  const rows = Object.entries(tally).toSorted(([, a], [, b]) => b - a);
+  return (
+    <ol>
+      {rows.map(([option, count]) => (
+        <li key={option}>
+          {option}: {count}
+        </li>
+      ))}
+    </ol>
+  );
+}
+```
+
+The two misuses:
+
+```text
+src/use-results.tsx(4,25): error TS2741: Property 'tally' is missing in type '{}' but required in type 'ResultsProps'.
+src/use-results.tsx(5,40): error TS2322: Type 'string' is not assignable to type 'number'.
+```
+
+</Solution>
+
+</Exercise>
+
+## Summary
+
+- A bundler strips types and does not check them; `tsc --noEmit` does the checking.
+- `module: "preserve"` (5.4) with `noEmit` and `allowImportingTsExtensions` fits a bundled app.
+- `lib: ["dom"]` brings browser types; since 6.0 it includes `dom.iterable`.
+- `.tsx` files need `jsx: "react-jsx"` and a bundler; Node cannot run them.
+- `import.meta.env` gets precise types by merging into `ImportMetaEnv`.
+
+Next: checking types on every change, in CI.

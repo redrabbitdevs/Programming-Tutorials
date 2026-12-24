@@ -1,0 +1,443 @@
+---
+language: typescript
+level: advanced
+module: Declarations and libraries
+order: 12
+title: Writing declaration files
+description: Describe a JavaScript library with a hand-written .d.ts file, covering functions, overloads, classes, globals and CommonJS modules that use export =.
+minVersion: "5.0"
+objectives:
+  - Write a `.d.ts` file next to a JavaScript module so TypeScript finds it
+  - Declare functions, overloads, constants and classes with `declare`
+  - Declare global names in a script file or with `declare global`
+  - Describe a CommonJS module with `export =`
+estimatedMinutes: 40
+fundamentals: []
+---
+
+A **declaration file** (`.d.ts`) holds types and no code. It tells the compiler what a JavaScript file exports, so TypeScript code can use that file with full checking. [Packages without types](../../intermediate/untyped-packages/) showed the one-line shim `declare module "x"`. This lesson writes complete declarations, the kind a library ships or you keep next to old JavaScript in your own project.
+
+Everything here is erasable, so the examples run with `node`. Each folder has the course `tsconfig.json` and a `package.json` with `"type": "module"`.
+
+## A JavaScript module without types
+
+Here is a small statistics module, `stats.js`:
+
+```js title="stats.js"
+export function mean(values) {
+  return values.reduce((sum, value) => sum + value, 0) / values.length;
+}
+
+export function median(values) {
+  const sorted = values.toSorted((a, b) => a - b);
+  const mid = Math.floor(sorted.length / 2);
+  if (sorted.length % 2 === 1) return sorted[mid];
+  return (sorted[mid - 1] + sorted[mid]) / 2;
+}
+
+export const version = "1.2.0";
+```
+
+A TypeScript file imports it with the `.js` name, because that is the file Node loads:
+
+```ts title="ds_stats.ts"
+import { mean, median, version } from "./stats.js";
+
+const times = [12, 7, 9, 30];
+console.log(`stats ${version}`);
+console.log(mean(times), median(times));
+```
+
+Under `strict`, the compiler refuses a module it knows nothing about:
+
+```bash frame="terminal"
+npx tsc --noEmit --pretty false
+```
+
+```text
+ds_stats.ts(1,39): error TS7016: Could not find a declaration file for module './stats.js'. '/home/you/decl/stats.js' implicitly has an 'any' type.
+```
+
+## The sibling .d.ts
+
+When TypeScript resolves `./stats.js` and there is no `stats.ts`, it looks for `stats.d.ts` in the same folder. Write one:
+
+```ts title="stats.d.ts"
+export declare function mean(values: readonly number[]): number;
+export declare function median(values: readonly number[]): number;
+export declare const version: string;
+```
+
+`declare` says "this exists somewhere else; here is its type". A declared function has a signature and no body, and a declared constant has a type and no value. `readonly number[]` promises that the function does not change the array, so callers can pass read-only arrays too.
+
+The error is gone, and the program runs:
+
+```bash frame="terminal"
+node ds_stats.ts
+```
+
+```text
+stats 1.2.0
+14.5 10.5
+```
+
+Now a wrong call is caught. This file splits a string and forgets to convert the parts to numbers:
+
+```ts title="ds_wrong.ts"
+import { median } from "./stats.js";
+
+const input = "12 7 9 30".split(" ");
+console.log(median(input));
+```
+
+The check reports the mistake:
+
+```bash frame="terminal"
+npx tsc --noEmit --pretty false
+```
+
+```text
+ds_wrong.ts(4,20): error TS2345: Argument of type 'string[]' is not assignable to parameter of type 'readonly number[]'.
+  Type 'string' is not assignable to type 'number'.
+```
+
+Node runs it anyway and prints `456`: the middle values `"9"` and `"12"` are joined into `"912"`, then halved.
+
+## Classes, overloads and exported types
+
+The second library, `units.js`, has a class with a private field and a function that accepts either a number and a unit, or a string such as `"750m"`:
+
+```js title="units.js"
+export class Distance {
+  #metres;
+
+  constructor(metres) {
+    this.#metres = metres;
+  }
+
+  get km() {
+    return this.#metres / 1000;
+  }
+
+  add(other) {
+    return new Distance(this.#metres + other.#metres);
+  }
+}
+```
+
+The function, in the same file:
+
+```js title="units.js (continued)"
+export function distance(value, unit = "m") {
+  if (typeof value === "string") {
+    const [, amount, suffix] = /^([\d.]+)(m|km)$/.exec(value);
+    return distance(Number(amount), suffix);
+  }
+  return new Distance(unit === "km" ? value * 1000 : value);
+}
+```
+
+Its declaration file can export types that have no JavaScript counterpart, such as `Unit`:
+
+```ts title="units.d.ts"
+export type Unit = "m" | "km";
+
+export declare class Distance {
+  #private;
+  constructor(metres: number);
+  get km(): number;
+  add(other: Distance): Distance;
+}
+
+export declare function distance(value: number, unit?: Unit): Distance;
+export declare function distance(text: `${number}${Unit}`): Distance;
+```
+
+Three things to notice:
+
+- A declared class lists its constructor and members without bodies. A getter is written as `get km(): number;`.
+- `#private;` records that the class has private fields, without naming them. This is what `tsc` itself writes, and it makes the class **nominal**: only real `Distance` objects match the type, not look-alike objects.
+- Two `declare function` lines with the same name are [overloads](../../beginner/overloads/). The second uses a [template literal type](../../intermediate/template-literal-types/) so that only strings like `"750m"` are accepted.
+
+A program using it:
+
+```ts title="ds_units.ts"
+import { distance } from "./units.js";
+
+const run = distance(5, "km").add(distance("750m"));
+console.log(run.km);
+```
+
+```text
+5.75
+```
+
+Both mistakes in this file are caught by the declarations alone:
+
+```ts title="ds_units_bad.ts"
+import { Distance, distance } from "./units.js";
+
+distance("5 miles");
+const fake: Distance = { km: 5, add: (other) => other };
+```
+
+The same command reports both lines:
+
+```bash frame="terminal"
+npx tsc --noEmit --pretty false
+```
+
+```text
+ds_units_bad.ts(3,10): error TS2769: No overload matches this call.
+  The last overload gave the following error.
+    Argument of type '"5 miles"' is not assignable to parameter of type '`${number}km` | `${number}m`'.
+ds_units_bad.ts(4,7): error TS2741: Property '#private' is missing in type '{ km: number; add: (other: Distance) => Distance; }' but required in type 'Distance'.
+```
+
+## Global names
+
+Some scripts add names to the global scope instead of exporting them. This one sets two globals:
+
+```js title="setup.js"
+globalThis.buildInfo = { version: "2.4.1", commit: "9f3c2ab" };
+globalThis.log = (message) => console.log(`[app] ${message}`);
+```
+
+A `.d.ts` file with no `import` or `export` at the top level is a **script**: everything it declares is global. Use `declare var` for variables:
+
+```ts title="globals.d.ts"
+declare var buildInfo: { version: string; commit: string };
+declare function log(message: string): void;
+```
+
+The file must be part of the program, for example through `include` in `tsconfig.json`; nothing imports it. Then the globals are typed everywhere:
+
+```ts title="ds_global.ts"
+import "./setup.js";
+
+log(`version ${buildInfo.version} (${buildInfo.commit})`);
+console.log(globalThis.buildInfo.version);
+```
+
+```text
+[app] version 2.4.1 (9f3c2ab)
+2.4.1
+```
+
+Inside a **module**, a file with an `import` or `export`, top-level declarations are local. Wrap global ones in `declare global`. The `export {};` line makes this file a module wherever it is used:
+
+```ts title="ds_registry.ts"
+export {};
+
+declare global {
+  var registry: Map<string, number>;
+}
+
+globalThis.registry ??= new Map();
+registry.set("requests", 3);
+console.log(globalThis.registry.get("requests"));
+```
+
+```text
+3
+```
+
+Write `var`, not `let` or `const`. Only `var` declarations become properties of `globalThis`, so with `let` the bare name `registry` type-checks but `globalThis.registry` reports TS2339, "Property 'registry' does not exist on type 'typeof globalThis'".
+
+## CommonJS modules: export =
+
+A CommonJS module that replaces `module.exports` with a function has no named or default export in the ES sense. Its declaration uses `export =`, and lives in a `.d.cts` file next to the `.cjs` file:
+
+```js title="greet.cjs"
+function greet(name) {
+  return `Hello, ${name}!`;
+}
+
+module.exports = greet;
+```
+
+The declaration names the function, then says the whole module **is** that function:
+
+```ts title="greet.d.cts"
+declare function greet(name: string): string;
+
+export = greet;
+```
+
+An ES module imports it as the default export, which is how Node exposes `module.exports`:
+
+```ts title="ds_cjs.ts"
+import greet from "./greet.cjs";
+
+console.log(greet("Ada"));
+```
+
+```text
+Hello, Ada!
+```
+
+`export =` is fine in a declaration file. In a `.ts` file it is [not erasable](../../beginner/erasable-syntax/), as lesson 17 explains. A common mistake is to write `export default function greet(...)` in the `.d.cts` file instead. That describes `module.exports.default`, which does not exist, and the compiler then rejects the call:
+
+```text
+ds_cjs.ts(3,13): error TS2349: This expression is not callable.
+  Type 'typeof import("/home/you/decl/greet")' has no call signatures.
+```
+
+## Common pitfalls
+
+- **Declarations that lie.** Nothing checks a `.d.ts` against the JavaScript it describes. If `stats.d.ts` said `median` returns `string`, every caller would believe it. Write the declarations from the code, and test the code.
+- **A `.ts` file with the same name.** With `stats.ts` and `stats.d.ts` side by side, the compiler uses `stats.ts` and ignores the declaration.
+- **One stray `import` in a global `.d.ts`.** It turns the script into a module, and every global it declared becomes a local name. Use `import type` inside `declare global`, or move the import.
+- **`skipLibCheck`.** It skips checking the contents of every `.d.ts` file, yours included. Run a check without it from time to time.
+
+## Exercises
+
+Each exercise gives you a JavaScript file to describe. All three run with `node`.
+
+<Exercise title="Temperature conversions">
+
+`temperature.js` exports `absoluteZero` (`-273.15`), `toCelsius(fahrenheit)` and `toFahrenheit(celsius)`. Write `temperature.d.ts`, then print `toCelsius(212)`, `toFahrenheit(-40)` and `absoluteZero`. Expected output: `100 -40 -273.15`.
+
+<Solution>
+
+The library:
+
+```js title="temperature.js"
+export const absoluteZero = -273.15;
+
+export function toCelsius(fahrenheit) {
+  return ((fahrenheit - 32) * 5) / 9;
+}
+
+export function toFahrenheit(celsius) {
+  return (celsius * 9) / 5 + 32;
+}
+```
+
+The declarations:
+
+```ts title="temperature.d.ts"
+export declare const absoluteZero: number;
+export declare function toCelsius(fahrenheit: number): number;
+export declare function toFahrenheit(celsius: number): number;
+```
+
+The program:
+
+```ts title="ex_ds_temperature.ts"
+import { absoluteZero, toCelsius, toFahrenheit } from "./temperature.js";
+
+console.log(toCelsius(212), toFahrenheit(-40), absoluteZero);
+```
+
+```text
+100 -40 -273.15
+```
+
+</Solution>
+
+</Exercise>
+
+<Exercise title="A generic class">
+
+`queue.js` exports a class `Queue` with a private `#items` array, `push(item)`, `shift()` (which returns `undefined` when empty) and a `size` getter. Declare it as a generic class `Queue<T>`. Push `"build"` and `"test"` into a `Queue<string>`, shift one, and print it in upper case with the size. Expected output: `BUILD 1`.
+
+<Solution>
+
+The library:
+
+```js title="queue.js"
+export class Queue {
+  #items = [];
+
+  push(item) {
+    this.#items.push(item);
+  }
+
+  shift() {
+    return this.#items.shift();
+  }
+
+  get size() {
+    return this.#items.length;
+  }
+}
+```
+
+A type parameter in a declaration costs nothing at run time. The JavaScript class does not know about `T`:
+
+```ts title="queue.d.ts"
+export declare class Queue<T> {
+  #private;
+  push(item: T): void;
+  shift(): T | undefined;
+  get size(): number;
+}
+```
+
+The program picks the element type:
+
+```ts title="ex_ds_queue.ts"
+import { Queue } from "./queue.js";
+
+const jobs = new Queue<string>();
+jobs.push("build");
+jobs.push("test");
+const next = jobs.shift();
+console.log(next?.toUpperCase(), jobs.size);
+```
+
+```text
+BUILD 1
+```
+
+</Solution>
+
+</Exercise>
+
+<Exercise title="A CommonJS function">
+
+`word-count.cjs` sets `module.exports` to a function `countWords(text)` that returns the number of words. Write its declaration file and call it from an ES module with `"  types are a promise  "`. Expected output: `4`.
+
+<Solution>
+
+```js title="word-count.cjs"
+module.exports = function countWords(text) {
+  return text.split(/\s+/).filter(Boolean).length;
+};
+```
+
+The declaration goes in `word-count.d.cts`, matching the `.cjs` extension:
+
+```ts title="word-count.d.cts"
+declare function countWords(text: string): number;
+
+export = countWords;
+```
+
+The default import is the function itself:
+
+```ts title="ex_ds_words.ts"
+import countWords from "./word-count.cjs";
+
+console.log(countWords("  types are a promise  "));
+```
+
+```text
+4
+```
+
+</Solution>
+
+</Exercise>
+
+## Summary
+
+- A `.d.ts` next to a `.js` file gives it types; `.d.cts` and `.d.mts` go with `.cjs` and `.mjs`.
+- `declare` introduces a value with a type and no implementation; overloads are repeated `declare function` lines.
+- A class with private fields is declared with `#private;`, which keeps it nominal.
+- A script `.d.ts` declares globals; a module uses `declare global`, with `var` for variables.
+- `export =` describes a CommonJS module whose `module.exports` is one value.
+- Declarations are trusted, not checked against the JavaScript.
+
+Next: merging declarations and adding to types you do not own.

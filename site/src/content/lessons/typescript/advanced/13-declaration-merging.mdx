@@ -1,0 +1,370 @@
+---
+language: typescript
+level: advanced
+module: Declarations and libraries
+order: 13
+title: Declaration merging and augmentation
+description: Combine declarations that share a name, add members to a library's interfaces with module augmentation, extend global types, and attach types to a function with a type-only namespace.
+minVersion: "5.0"
+objectives:
+  - Predict which declarations merge and which are duplicates
+  - Attach types to a function or class with a type-only `namespace`
+  - Add members to a module's interface with `declare module`
+  - Extend global types such as `NodeJS.ProcessEnv` with `declare global`
+estimatedMinutes: 35
+fundamentals: []
+---
+
+Two declarations with the same name in the same scope are sometimes an error and sometimes combined into one. The combining is called **declaration merging**. It is how libraries let you add to their types, and how the type of `process.env` can learn about your variables. All examples run with `node`.
+
+## Interfaces merge
+
+Two `interface` declarations with the same name become one interface with the members of both:
+
+```ts title="dm_interface.ts"
+interface Settings {
+  theme: "light" | "dark";
+}
+
+interface Settings {
+  fontSize: number;
+}
+
+const settings: Settings = { theme: "dark", fontSize: 14 };
+console.log(settings);
+```
+
+```text
+{ theme: 'dark', fontSize: 14 }
+```
+
+A member that appears in both must have the same type. Here the second declaration says `fontSize: string`:
+
+```ts title="dm_conflict.ts"
+interface Settings {
+  fontSize: number;
+}
+
+interface Settings {
+  fontSize: string;
+}
+```
+
+The check:
+
+```bash frame="terminal"
+npx tsc --noEmit --pretty false
+```
+
+```text
+dm_conflict.ts(6,3): error TS2717: Subsequent property declarations must have the same type.  Property 'fontSize' must be of type 'number', but here has type 'string'.
+```
+
+Type aliases never merge. A second `type Settings = ...` is TS2300, "Duplicate identifier 'Settings'". This adds one point to [interfaces versus aliases](../../beginner/interfaces-vs-aliases/): only an interface can be extended from outside its file.
+
+## Types on a function: a type-only namespace
+
+A function and a `namespace` with the same name merge, so `wrap.Options` can name the options of `wrap`. The function:
+
+```ts title="dm_namespace.ts"
+function wrap(text: string, options: wrap.Options = {}): string[] {
+  const width = options.width ?? 20;
+  const lines: string[] = [];
+  let line = "";
+  for (const word of text.split(" ")) {
+    if (line && (line + " " + word).length > width) {
+      lines.push(line);
+      line = word;
+    } else {
+      line = line ? `${line} ${word}` : word;
+    }
+  }
+  return [...lines, line];
+}
+```
+
+The namespace holds only a type. With no values inside, it produces no JavaScript, so it is **erasable**: Node runs the file, and `erasableSyntaxOnly` accepts it. Only a namespace with values, such as `export const`, is refused.
+
+```ts title="dm_namespace.ts (continued)"
+namespace wrap {
+  export type Options = { width?: number };
+}
+
+const options: wrap.Options = { width: 12 };
+console.log(wrap("types describe the code they sit next to", options));
+```
+
+```text
+[ 'types', 'describe the', 'code they', 'sit next to' ]
+```
+
+Callers import one name and get both the function and its types. Many `@types` packages use this pattern, often with `export =`, to describe CommonJS libraries whose main export is a function with properties.
+
+## Module augmentation
+
+A library can leave an interface open on purpose, for its users to fill in. This event emitter takes its event names and payloads from `EventMap`, which starts empty:
+
+```ts title="lib/events.ts"
+export interface EventMap {}
+
+type Handler<T> = (payload: T) => void;
+const handlers = new Map<string, Handler<never>[]>();
+
+export function on<K extends keyof EventMap>(
+  name: K,
+  handler: Handler<EventMap[K]>,
+): void {
+  handlers.set(name, [...(handlers.get(name) ?? []), handler]);
+}
+```
+
+`emit` has the same shape. The `as never` is needed because the map stores handlers for every event under one type:
+
+```ts title="lib/events.ts (continued)"
+export function emit<K extends keyof EventMap>(
+  name: K,
+  payload: EventMap[K],
+): void {
+  for (const handler of handlers.get(name) ?? []) handler(payload as never);
+}
+```
+
+The application adds its events with `declare module`, naming the module exactly as it imports it. Inside, `interface EventMap` merges with the library's declaration:
+
+```ts title="dm_events.ts"
+import { emit, on } from "./lib/events.ts";
+
+declare module "./lib/events.ts" {
+  interface EventMap {
+    login: { user: string };
+    logout: { user: string; reason: "timeout" | "manual" };
+  }
+}
+
+on("login", ({ user }) => console.log(`${user} logged in`));
+on("logout", (event) => console.log(`${event.user}: ${event.reason}`));
+
+emit("login", { user: "ada" });
+emit("logout", { user: "ada", reason: "timeout" });
+```
+
+```text
+ada logged in
+ada: timeout
+```
+
+Event names and payloads are now checked everywhere, though the library knows nothing about them:
+
+```ts title="dm_events_bad.ts"
+import { emit } from "./lib/events.ts";
+
+declare module "./lib/events.ts" {
+  interface EventMap {
+    login: { user: string };
+  }
+}
+
+emit("login", { name: "ada" });
+emit("signup", { user: "ada" });
+```
+
+The check reports both calls:
+
+```bash frame="terminal"
+npx tsc --noEmit --pretty false
+```
+
+```text
+dm_events_bad.ts(9,17): error TS2353: Object literal may only specify known properties, and 'name' does not exist in type '{ user: string; }'.
+dm_events_bad.ts(10,6): error TS2345: Argument of type '"signup"' is not assignable to parameter of type '"login"'.
+```
+
+For a package, the name is the package name: `declare module "fastify" { ... }`. The augmenting file must be a module, with at least one `import` or `export`, and the augmentation applies to the whole program, wherever that file is.
+
+## Global augmentation
+
+Global types merge the same way, from inside `declare global`. The `@types/node` package declares `process.env` as `NodeJS.ProcessEnv`, an interface inside a type-only namespace, with an index signature that makes every variable `string | undefined`. You can add the variables your program knows:
+
+```ts title="dm_env.ts"
+export {};
+
+declare global {
+  namespace NodeJS {
+    interface ProcessEnv {
+      APP_MODE?: "development" | "production";
+    }
+  }
+}
+
+const mode = process.env.APP_MODE ?? "development";
+const label: "development" | "production" = mode;
+console.log(`mode: ${label}`);
+```
+
+Run it with the variable set:
+
+```bash frame="terminal"
+APP_MODE=production node dm_env.ts
+```
+
+```text
+mode: production
+```
+
+This is a claim, not a check: with `APP_MODE=staging` the program prints `mode: staging`, while its type says that cannot happen. Validate environment variables at start-up, as in [unknown at the boundaries](../../intermediate/unknown-at-boundaries/), and augment only what you validated.
+
+## What merges
+
+| Declarations with one name | Result |
+|---|---|
+| interface + interface | one interface |
+| namespace + function, class or enum | the namespace's members are added |
+| class + interface | the interface's members are added to the instance type |
+| type + type, or class + class | TS2300 duplicate identifier |
+
+## Common pitfalls
+
+- **Augmenting by a different name.** `declare module "./lib/events"` without `.ts` does not resolve under `nodenext` (TS2835), so nothing is added: `keyof EventMap` stays `never` and every `on` call fails. Use the specifier your imports use.
+- **Expecting augmentation to add code.** It only describes. If you add a method to a library's class type, something must also add it at run time.
+- **Merging to change a type.** A merged member cannot change an existing member's type (TS2717). Augmentation can only add.
+- **Using a namespace with values.** `namespace wrap { export const x = 1 }` is not erasable. Lesson 17 covers it.
+
+## Exercises
+
+<Exercise title="Augment a library's options">
+
+`lib/theme.ts` exports `interface ThemeColors { primary: string }` and `defineTheme(colors: ThemeColors)`, which returns a frozen copy. Without editing the library, make `accent: string` a required colour, call `defineTheme` with both colours, and print the keys of the result. Expected output: `primary, accent`. A call without `accent` should then fail to type-check.
+
+<Solution>
+
+The library:
+
+```ts title="lib/theme.ts"
+export interface ThemeColors {
+  primary: string;
+}
+
+export function defineTheme(colors: ThemeColors): Readonly<ThemeColors> {
+  return Object.freeze({ ...colors });
+}
+```
+
+The augmentation and the call:
+
+```ts title="ex_dm_theme.ts"
+import { defineTheme } from "./lib/theme.ts";
+
+declare module "./lib/theme.ts" {
+  interface ThemeColors {
+    accent: string;
+  }
+}
+
+const theme = defineTheme({ primary: "#1d4ed8", accent: "#f59e0b" });
+console.log(Object.keys(theme).join(", "));
+```
+
+```text
+primary, accent
+```
+
+</Solution>
+
+</Exercise>
+
+<Exercise title="A class and an interface">
+
+Write a class `Celsius` with a `value` field. In a separate `interface Celsius`, declare `format(): string`, and add the method by assigning to `Celsius.prototype.format`. Print `new Celsius(21.5).format()`. Expected output: `21.5 °C`.
+
+<Solution>
+
+```ts title="ex_dm_class.ts"
+class Celsius {
+  value: number;
+
+  constructor(value: number) {
+    this.value = value;
+  }
+}
+
+interface Celsius {
+  format(): string;
+}
+
+Celsius.prototype.format = function () {
+  return `${this.value} °C`;
+};
+
+console.log(new Celsius(21.5).format());
+```
+
+```text
+21.5 °C
+```
+
+The compiler types `this` in the function as `Celsius`, from the merged interface. It cannot see whether the assignment ever runs: delete it, and the program still type-checks and fails at run time. This is why the pattern is mostly found in declarations of older libraries.
+
+</Solution>
+
+</Exercise>
+
+<Exercise title="A CommonJS function with properties">
+
+`slugify.cjs` sets `module.exports` to a function `slugify(text, options)` that also has a property `slugify.separator` (`"-"`), used when `options.separator` is missing. Write `slugify.d.cts` with `export =`, a merged namespace for the property and an `Options` type. Print `slugify("Hello, Typed World!")` with `slugify.separator`, then the same text with `{ separator: "_" }`, typed as `slugify.Options`. Expected output: `hello-typed-world -`, then `hello_typed_world`.
+
+<Solution>
+
+The library:
+
+```js title="slugify.cjs"
+function slugify(text, options = {}) {
+  const separator = options.separator ?? slugify.separator;
+  const words = text.toLowerCase().split(/\W+/).filter(Boolean);
+  return words.join(separator);
+}
+
+slugify.separator = "-";
+module.exports = slugify;
+```
+
+Inside `declare namespace` every member is already ambient, so `const separator: string;` needs no value:
+
+```ts title="slugify.d.cts"
+declare function slugify(text: string, options?: slugify.Options): string;
+
+declare namespace slugify {
+  type Options = { separator?: string };
+  const separator: string;
+}
+
+export = slugify;
+```
+
+`slugify.Options` names the type, `slugify.separator` the value:
+
+```ts title="ex_dm_slugify.ts"
+import slugify from "./slugify.cjs";
+
+const options: slugify.Options = { separator: "_" };
+console.log(slugify("Hello, Typed World!"), slugify.separator);
+console.log(slugify("Hello, Typed World!", options));
+```
+
+```text
+hello-typed-world -
+hello_typed_world
+```
+
+</Solution>
+
+</Exercise>
+
+## Summary
+
+- Interfaces with one name merge; members they share must agree. Type aliases and classes do not merge with themselves.
+- A type-only `namespace` attaches types to a function or class and is erasable.
+- `declare module "specifier"` in a module file adds to that module's interfaces.
+- `declare global` adds to global types, such as `NodeJS.ProcessEnv`.
+- Merged and augmented types are claims; validate what comes from outside.
+
+Next: publishing a package whose types resolve for every user.

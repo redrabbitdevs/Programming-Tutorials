@@ -1,0 +1,686 @@
+---
+language: typescript
+level: advanced
+module: Compiling, bundling and shipping
+order: 21
+title: "Project: a typed full-stack app"
+description: Port the JavaScript link shortener to TypeScript, with shared types and validation for server and browser, a branded short-code type, project references that keep platform code apart, and typed integration tests.
+minVersion: "5.8"
+objectives:
+  - Split an app into shared, server, client and test projects with their own platform types
+  - Validate data at both ends of an HTTP API with the same shared code
+  - Use a branded type for identifiers that come from outside
+  - Build the whole app with `tsc -b` and test it from the sources
+  - Review the techniques of the advanced level
+estimatedMinutes: 75
+fundamentals: ["fundamentals/beginner/28-clean-code-and-security-basics"]
+---
+
+This project ports the link shortener from [the JavaScript full-stack project](../../../javascript/advanced/project-fullstack/) to TypeScript. Read that lesson first: the behaviour is the same, so this page covers what the types add. Three things change the most:
+
+- **One definition of the API.** The request and reply types, and the code that validates them, live in `shared/` and are used by both the server and the browser.
+- **A `ShortCode` type.** A short code that came from a URL path is a `string` until it has been checked; only then is it a `ShortCode`, a [branded type](../branded-types/).
+- **Platform boundaries enforced by the compiler.** With [project references](../project-references/), `shared/` cannot use `node:` modules or the DOM, `client/` cannot use Node, and `server/` cannot use the DOM.
+
+It needs no packages at run time; `typescript` and `@types/node` are the only dev dependencies.
+
+```text
+lnk/
+  package.json
+  tsconfig.json          references the four projects
+  tsconfig.base.json     shared options
+  shared/                links.ts, api.ts, platform.d.mts
+  server/                store.ts, http.ts, main.ts
+  client/                client.ts (compiled for the browser)
+  test/                  app.test.ts
+  public/index.html
+```
+
+## Four projects, four platforms
+
+The base configuration gives every project the plain ECMAScript library and no global types:
+
+```json title="lnk/tsconfig.base.json"
+{
+  "compilerOptions": {
+    "target": "es2023",
+    "lib": ["es2023"],
+    "module": "nodenext",
+    "composite": true,
+    "rewriteRelativeImportExtensions": true,
+    "verbatimModuleSyntax": true,
+    "erasableSyntaxOnly": true,
+    "strict": true,
+    "types": []
+  }
+}
+```
+
+Each project then adds its platform. The server adds Node's types:
+
+```json title="lnk/server/tsconfig.json"
+{
+  "extends": "../tsconfig.base.json",
+  "compilerOptions": {
+    "rootDir": ".",
+    "outDir": "../dist/server",
+    "types": ["node"]
+  },
+  "references": [{ "path": "../shared" }]
+}
+```
+
+The client adds `"lib": ["es2023", "dom"]` instead, and the tests add `"types": ["node"]` and reference both `shared` and `server`. `shared/tsconfig.json` adds nothing but `rootDir` and `outDir`. The root `tsconfig.json` lists the four projects with `"files": []`.
+
+So a stray platform import in `shared/` is a compile error. This file tries both:
+
+```ts title="shared/oops.ts"
+import { readFile } from "node:fs/promises";
+
+export const title = document.title;
+export const load = readFile;
+```
+
+Build:
+
+```bash frame="terminal"
+npx tsc -b --pretty false
+```
+
+```text
+shared/oops.ts(1,26): error TS2591: Cannot find name 'node:fs/promises'. Do you need to install type definitions for node? Try `npm i --save-dev @types/node` and then add 'node' to the types field in your tsconfig.
+shared/oops.ts(3,22): error TS2584: Cannot find name 'document'. Do you need to change your target library? Try changing the 'lib' compiler option to include 'dom'.
+```
+
+There is one thing shared code does need from the platform: `URL`, which is not part of ECMAScript. Browsers and Node both provide it. Declare exactly the part you use, as in [declaration files](../declaration-files/):
+
+```ts title="lnk/shared/platform.d.mts"
+export {};
+
+declare global {
+  var URL: {
+    canParse(text: string): boolean;
+    new (text: string): { readonly protocol: string };
+  };
+}
+```
+
+The `.d.mts` extension marks an ES module declaration file, so the global declaration goes inside `declare global`. If `shared/` ever uses more of `URL`, the compiler says so, and this file grows on purpose.
+
+## Short codes and URLs
+
+The brand makes `ShortCode` a separate type. `encodeId` produces one, so it may assert the brand:
+
+```ts title="lnk/shared/links.ts"
+declare const brand: unique symbol;
+export type ShortCode = string & { readonly [brand]: "ShortCode" };
+
+const ALPHABET =
+  "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+
+export function encodeId(n: number): ShortCode {
+  let code = "";
+  do {
+    code = ALPHABET[n % 62] + code;
+    n = Math.floor(n / 62);
+  } while (n > 0);
+  return code as ShortCode;
+}
+```
+
+Anything else must go through `toShortCode`, which checks the text. `checkUrl` is the JavaScript version with types:
+
+```ts title="lnk/shared/links.ts (continued)"
+export function toShortCode(text: string): ShortCode | null {
+  return /^[0-9a-zA-Z]{1,12}$/.test(text) ? (text as ShortCode) : null;
+}
+
+export function checkUrl(text: string): string | null {
+  if (!URL.canParse(text)) return "not a valid URL";
+  const { protocol } = new URL(text);
+  if (protocol !== "http:" && protocol !== "https:") {
+    return "only http and https links";
+  }
+  return null;
+}
+```
+
+## The API, defined once
+
+`api.ts` holds the types both sides agree on, and a parser for each message that crosses the network. A request body arrives as `unknown`; [narrowing](../../intermediate/unknown-at-boundaries/) turns it into a `CreateLink` or an error message:
+
+```ts title="lnk/shared/api.ts"
+import { checkUrl, toShortCode, type ShortCode } from "./links.ts";
+
+export type Link = { code: ShortCode; url: string; visits: number };
+export type CreateLink = { url: string };
+export type ApiError = { error: string };
+
+type Parsed<T> = { ok: true; value: T } | { ok: false; error: string };
+
+export function parseCreateLink(body: unknown): Parsed<CreateLink> {
+  if (typeof body !== "object" || body === null || !("url" in body)) {
+    return { ok: false, error: "url required" };
+  }
+  const { url } = body;
+  if (typeof url !== "string") return { ok: false, error: "url required" };
+  const problem = checkUrl(url);
+  return problem ? { ok: false, error: problem } : { ok: true, value: { url } };
+}
+```
+
+The browser must not trust the server blindly either. `parseLink` checks a reply, and brands its code on the way:
+
+```ts title="lnk/shared/api.ts (continued)"
+export function parseLink(body: unknown): Link | null {
+  if (typeof body !== "object" || body === null) return null;
+  if (!("code" in body && "url" in body && "visits" in body)) return null;
+  const { code, url, visits } = body;
+  if (typeof code !== "string" || typeof url !== "string") return null;
+  const shortCode = toShortCode(code);
+  if (!shortCode || typeof visits !== "number") return null;
+  return { code: shortCode, url, visits };
+}
+```
+
+## The server
+
+The store's type is written out, so both the implementation and the tests are checked against it. `get` and `visit` accept only a `ShortCode`:
+
+```ts title="lnk/server/store.ts"
+import type { Link } from "../shared/api.ts";
+import { encodeId, type ShortCode } from "../shared/links.ts";
+
+export type Store = {
+  add(url: string): Link;
+  get(code: ShortCode): Link | null;
+  visit(code: ShortCode): string | null;
+};
+
+export function createStore(firstId = 1000): Store {
+  const links = new Map<ShortCode, Link>();
+  let nextId = firstId;
+  return {
+    add(url) {
+      const link = { code: encodeId(nextId++), url, visits: 0 };
+      links.set(link.code, link);
+      return { ...link };
+    },
+```
+
+The methods get their parameter types from `Store`, with no annotations of their own:
+
+```ts title="lnk/server/store.ts (continued)"
+    get(code) {
+      const link = links.get(code);
+      return link ? { ...link } : null;
+    },
+    visit(code) {
+      const link = links.get(code);
+      if (link) link.visits++;
+      return link?.url ?? null;
+    },
+  };
+}
+```
+
+The HTTP layer starts with the static files, written as a table of [labelled tuples](../../beginner/arrays-and-tuples/). The browser gets the **compiled** client and shared code from `dist/`:
+
+```ts title="lnk/server/http.ts"
+import { readFile } from "node:fs/promises";
+import { createServer, type IncomingMessage, type Server } from "node:http";
+import type { ServerResponse } from "node:http";
+import { join } from "node:path";
+import { parseCreateLink, type ApiError, type Link } from "../shared/api.ts";
+import { toShortCode } from "../shared/links.ts";
+import type { Store } from "./store.ts";
+
+const js = "text/javascript; charset=utf-8";
+const files: Record<string, [path: string, type: string]> = {
+  "/": ["public/index.html", "text/html; charset=utf-8"],
+  "/client/client.js": ["dist/client/client.js", js],
+  "/shared/api.js": ["dist/shared/api.js", js],
+  "/shared/links.js": ["dist/shared/links.js", js],
+};
+```
+
+`HttpError` declares its field and assigns it, instead of a parameter property, so the file stays erasable. `sendJson` accepts only the two body types the API defines:
+
+```ts title="lnk/server/http.ts (continued)"
+class HttpError extends Error {
+  status: number;
+
+  constructor(status: number, message: string) {
+    super(message);
+    this.status = status;
+  }
+}
+
+function sendJson(
+  response: ServerResponse,
+  status: number,
+  body: Link | ApiError,
+): void {
+  response.writeHead(status, { "Content-Type": "application/json" });
+  response.end(JSON.stringify(body));
+}
+```
+
+The body reader is the JavaScript one with a size limit in bytes. Its result is `unknown`, which forces every caller to validate:
+
+```ts title="lnk/server/http.ts (continued)"
+async function readJson(request: IncomingMessage, limit = 10_000) {
+  const chunks: Buffer[] = [];
+  let bytes = 0;
+  for await (const chunk of request as AsyncIterable<Buffer>) {
+    bytes += chunk.byteLength;
+    if (bytes > limit) throw new HttpError(413, "body too large");
+    chunks.push(chunk);
+  }
+  try {
+    return JSON.parse(Buffer.concat(chunks).toString("utf8")) as unknown;
+  } catch {
+    throw new HttpError(400, "invalid JSON");
+  }
+}
+```
+
+The API handler uses the shared parser, and turns the path segment into a `ShortCode` before it reaches the store. Passing `match[1]` to `store.get` directly would be TS2345:
+
+```ts title="lnk/server/http.ts (continued)"
+type Reply = [status: number, body: Link];
+
+async function api(
+  store: Store,
+  request: IncomingMessage,
+  path: string,
+): Promise<Reply> {
+  if (request.method === "POST" && path === "/api/links") {
+    const parsed = parseCreateLink(await readJson(request));
+    if (!parsed.ok) throw new HttpError(400, parsed.error);
+    return [201, store.add(parsed.value.url)];
+  }
+  const match = /^\/api\/links\/(\w+)$/.exec(path);
+  const code = match ? toShortCode(match[1]) : null;
+  const link = request.method === "GET" && code ? store.get(code) : null;
+  if (link) return [200, link];
+  throw new HttpError(404, "not found");
+}
+```
+
+The router serves files, then the API:
+
+```ts title="lnk/server/http.ts (continued)"
+async function route(
+  store: Store,
+  request: IncomingMessage,
+  response: ServerResponse,
+  root: string,
+): Promise<void> {
+  const path = new URL(request.url ?? "/", "http://localhost").pathname;
+  const file = request.method === "GET" ? files[path] : undefined;
+  if (file) {
+    response.writeHead(200, { "Content-Type": file[1] });
+    response.end(await readFile(join(root, file[0])));
+    return;
+  }
+  if (path.startsWith("/api/")) {
+    const [status, body] = await api(store, request, path);
+    return sendJson(response, status, body);
+  }
+```
+
+Everything else is a short code, checked before the lookup:
+
+```ts title="lnk/server/http.ts (continued)"
+  const code = toShortCode(path.slice(1));
+  const target = request.method === "GET" && code ? store.visit(code) : null;
+  if (!target) throw new HttpError(404, "not found");
+  response.writeHead(302, { Location: target }).end();
+}
+```
+
+In `catch`, `error` is `unknown`; `instanceof HttpError` narrows it. The root folder is an option so tests can point it at the sources:
+
+```ts title="lnk/server/http.ts (continued)"
+type Options = { root?: string; write?: (line: string) => void };
+
+export function createApp(store: Store, options: Options = {}): Server {
+  const { root = process.cwd(), write = console.log } = options;
+  return createServer(async (request, response) => {
+    try {
+      await route(store, request, response, root);
+    } catch (error) {
+      const known = error instanceof HttpError;
+      if (!known) write(String(error));
+      const status = known ? error.status : 500;
+      const message = known ? error.message : "internal error";
+      write(`${request.method} ${request.url} -> ${status} ${message}`);
+      sendJson(response, status, { error: message });
+    }
+  });
+}
+```
+
+`server/main.ts` is the JavaScript entry point with `.ts` imports: it reads `PORT` and calls `listen`.
+
+## The browser client
+
+The page is the JavaScript lesson's, with one change: it loads `/client/client.js`. The client imports the shared modules with `.ts` paths, which `tsc` rewrites to the `/shared/*.js` files the server serves. Narrowing the two elements once at the top keeps the arrow function below free of `null` checks, because `const` narrowing carries into closures created afterwards:
+
+```ts title="lnk/client/client.ts"
+import { parseLink, type CreateLink } from "../shared/api.ts";
+import { checkUrl } from "../shared/links.ts";
+
+const form = document.querySelector("form");
+const result = document.querySelector("#result");
+if (!form || !result) throw new Error("page is missing its form");
+
+const show = (text: string, href?: string): void => {
+  if (href === undefined) {
+    result.textContent = text;
+    return;
+  }
+  const link = Object.assign(document.createElement("a"), { href });
+  link.textContent = text;
+  result.replaceChildren(link);
+};
+```
+
+`response.json()` is typed `any` with the `dom` library, so the client stores it as `unknown` and lets `parseLink` decide:
+
+```ts title="lnk/client/client.ts (continued)"
+async function shorten(url: string): Promise<void> {
+  const body: CreateLink = { url };
+  const response = await fetch("/api/links", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  const data: unknown = await response.json();
+  const link = response.ok ? parseLink(data) : null;
+  if (!link) return show(`could not shorten (${response.status})`);
+  const href = new URL(`/${link.code}`, location.href).href;
+  show(href, href);
+}
+```
+
+The form handler checks the URL locally, with the same `checkUrl` the server runs:
+
+```ts title="lnk/client/client.ts (continued)"
+form.addEventListener("submit", (event) => {
+  event.preventDefault();
+  const input = form.elements.namedItem("url");
+  if (!(input instanceof HTMLInputElement)) return;
+  const problem = checkUrl(input.value.trim());
+  if (problem) return show(problem);
+  void shorten(input.value.trim());
+});
+```
+
+## Integration tests
+
+The tests drive the server through real HTTP, as in the JavaScript project, and validate the replies with the same `parseLink` the browser uses:
+
+```ts title="lnk/test/app.test.ts"
+import assert from "node:assert/strict";
+import type { AddressInfo } from "node:net";
+import { join } from "node:path";
+import { after, before, describe, it } from "node:test";
+import { createApp } from "../server/http.ts";
+import { createStore } from "../server/store.ts";
+import { parseLink } from "../shared/api.ts";
+
+describe("link shortener", () => {
+  const lines: string[] = [];
+  const root = join(import.meta.dirname, "..");
+  const write = (line: string) => lines.push(line);
+  const server = createApp(createStore(), { root, write });
+  let base = "";
+  before(async () => {
+    await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
+    base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  });
+  after(() => server.close());
+```
+
+`assert.ok(link)` narrows `link` from `Link | null` to `Link`, so the lines after it need no `?.`:
+
+```ts title="lnk/test/app.test.ts (continued)"
+  const shorten = (body: unknown) =>
+    fetch(`${base}/api/links`, { method: "POST", body: JSON.stringify(body) });
+
+  it("shortens a link and redirects to it", async () => {
+    const created = await shorten({ url: "https://example.com/a/long/path" });
+    assert.equal(created.status, 201);
+    const link = parseLink(await created.json());
+    assert.ok(link, "the reply is a Link");
+    assert.equal(link.code, "g8");
+
+    const visit = await fetch(`${base}/${link.code}`, { redirect: "manual" });
+    assert.equal(visit.status, 302);
+    assert.equal(visit.headers.get("location"), link.url);
+  });
+```
+
+The failure cases include bodies with the wrong shape, which now come back as 400 with a message, instead of reaching the store:
+
+```ts title="lnk/test/app.test.ts (continued)"
+  it("rejects bodies that are not a valid CreateLink", async () => {
+    const cases = [{ url: "javascript:alert(1)" }, { link: "x" }, "text"];
+    for (const body of cases) {
+      assert.equal((await shorten(body)).status, 400);
+    }
+    assert.match(lines.at(-1) ?? "", /-> 400 url required$/);
+  });
+
+  it("answers 413 when the body is over 10,000 bytes", async () => {
+    const url = `https://example.com/${"é".repeat(6_000)}`;
+    const response = await shorten({ url });
+    assert.equal(response.status, 413);
+    assert.deepEqual(await response.json(), { error: "body too large" });
+  });
+```
+
+A path that is not a valid short code never reaches the store:
+
+```ts title="lnk/test/app.test.ts (continued)"
+  it("serves the page and 404s unknown or malformed codes", async () => {
+    const page = await fetch(base);
+    assert.match(page.headers.get("content-type") ?? "", /^text\/html/);
+    assert.equal((await fetch(`${base}/nope`)).status, 404);
+    assert.equal((await fetch(`${base}/no-such_code`)).status, 404);
+  });
+});
+```
+
+The tests run from the sources:
+
+```bash frame="terminal"
+node --test --test-reporter=spec test/
+```
+
+```text
+▶ link shortener
+  ✔ shortens a link and redirects to it
+  ✔ rejects bodies that are not a valid CreateLink
+  ✔ answers 413 when the body is over 10,000 bytes
+  ✔ serves the page and 404s unknown or malformed codes
+✔ link shortener
+ℹ tests 4
+ℹ suites 1
+ℹ pass 4
+ℹ fail 0
+```
+
+(Durations and the zero counters are trimmed.)
+
+## Build, run and check
+
+The scripts:
+
+```json title="lnk/package.json"
+{
+  "name": "lnk",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=22.18" },
+  "scripts": {
+    "build": "tsc -b",
+    "start": "node dist/server/main.js",
+    "test": "node --test test/"
+  },
+  "devDependencies": {
+    "@types/node": "26.6.6",
+    "typescript": "7.0.2"
+  }
+}
+```
+
+`npm run build` builds `shared`, then `server` and `client`, then `test`. `npm start` runs the compiled server; `node server/main.ts` works too, but the browser still needs `dist/client/`. In CI, the workflow from [the previous lesson](../typescript-in-ci/) runs `npm ci`, `npm run build` and `npm test`; `tsc -b` is the type check.
+
+## Exercises
+
+The solutions import from `lnk/` and run with `node`.
+
+<Exercise title="Custom codes">
+
+Write `parseCustom(body)`, which accepts the same bodies as `parseCreateLink` plus an optional `code`. A valid code is returned as a `ShortCode`; an invalid one gives the error `invalid code`. Print the JSON result for `{ url }`, `{ url, code: "docs" }` and `{ url, code: "no way" }`. Expected output: two `ok: true` results, the second with `"code":"docs"`, then `{"ok":false,"error":"invalid code"}`.
+
+<Solution>
+
+`parseCustom` reuses `parseCreateLink` and only adds the code check:
+
+```ts title="ex_fs_custom.ts"
+import { parseCreateLink } from "../lnk/shared/api.ts";
+import { toShortCode, type ShortCode } from "../lnk/shared/links.ts";
+
+type CustomLink = { url: string; code?: ShortCode };
+type Parsed = { ok: true; value: CustomLink } | { ok: false; error: string };
+
+function parseCustom(body: unknown): Parsed {
+  const parsed = parseCreateLink(body);
+  if (!parsed.ok) return parsed;
+  if (typeof body !== "object" || body === null || !("code" in body)) {
+    return parsed;
+  }
+  const code = typeof body.code === "string" ? toShortCode(body.code) : null;
+  if (!code) return { ok: false, error: "invalid code" };
+  return { ok: true, value: { ...parsed.value, code } };
+}
+
+const url = "https://example.com/";
+for (const body of [{ url }, { url, code: "docs" }, { url, code: "no way" }]) {
+  console.log(JSON.stringify(parseCustom(body)));
+}
+```
+
+```text
+{"ok":true,"value":{"url":"https://example.com/"}}
+{"ok":true,"value":{"url":"https://example.com/","code":"docs"}}
+{"ok":false,"error":"invalid code"}
+```
+
+The returned type says `code?: ShortCode`, so the store method that takes it, `addWithCode` in the JavaScript lesson, cannot be called with an unchecked string.
+
+</Solution>
+
+</Exercise>
+
+<Exercise title="A typed API client">
+
+Write `createLink(base, url)`, which posts to the API and returns `{ ok: true, link }` or `{ ok: false, error }`, never throwing for an error reply. Start the app on port 0 in the same script and call it with a valid and an invalid URL. Expected output: a result with `code: 'g8'`, then `{ ok: false, error: 'only http and https links' }`.
+
+<Solution>
+
+```ts title="ex_fs_client.ts"
+import type { AddressInfo } from "node:net";
+import { parseLink, type Link } from "../lnk/shared/api.ts";
+import { createApp } from "../lnk/server/http.ts";
+import { createStore } from "../lnk/server/store.ts";
+
+type Result = { ok: true; link: Link } | { ok: false; error: string };
+
+async function createLink(base: string, url: string): Promise<Result> {
+  const response = await fetch(`${base}/api/links`, {
+    method: "POST",
+    body: JSON.stringify({ url }),
+  });
+  const data: unknown = await response.json();
+  const link = response.ok ? parseLink(data) : null;
+  if (link) return { ok: true, link };
+  const error = (data as { error?: unknown }).error;
+  return { ok: false, error: typeof error === "string" ? error : "bad reply" };
+}
+```
+
+The script starts its own server with a silent log:
+
+```ts title="ex_fs_client.ts (continued)"
+const server = createApp(createStore(), { write: () => {} });
+await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
+const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+console.log(await createLink(base, "https://example.com/"));
+console.log(await createLink(base, "ftp://example.com/"));
+server.close();
+```
+
+```text
+{
+  ok: true,
+  link: { code: 'g8', url: 'https://example.com/', visits: 0 }
+}
+{ ok: false, error: 'only http and https links' }
+```
+
+</Solution>
+
+</Exercise>
+
+<Exercise title="Type tests for the API">
+
+Using the `Equal` and `Expect` helpers from [testing types](../testing-types/), assert that `Store["get"]` takes a `ShortCode` and that `Link["code"]` is a `ShortCode`, and use `@ts-expect-error` to show that `store.get("g8")` is rejected. Print `types ok`, `encodeId(1000)` and the type of the checked function. Expected result: `tsc` reports nothing, and the output is `types ok g8 function`.
+
+<Solution>
+
+```ts title="ex_fs_types.ts"
+import type { Link } from "../lnk/shared/api.ts";
+import { encodeId, type ShortCode } from "../lnk/shared/links.ts";
+import type { Store } from "../lnk/server/store.ts";
+
+type Equal<A, B> =
+  (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2
+    ? true
+    : false;
+type Expect<T extends true> = T;
+
+type _get = Expect<Equal<Parameters<Store["get"]>[0], ShortCode>>;
+type _code = Expect<Equal<Link["code"], ShortCode>>;
+
+declare const store: Store;
+// @ts-expect-error a plain string is not a ShortCode
+const check = () => store.get("g8");
+
+console.log("types ok", encodeId(1000), typeof check);
+```
+
+```text
+types ok g8 function
+```
+
+If someone changes `get` to accept `string`, the `@ts-expect-error` line becomes an error ("Unused '@ts-expect-error' directive"), and so does `_get`.
+
+</Solution>
+
+</Exercise>
+
+## The advanced level in review
+
+This project used something from each module:
+
+- **Type-level programming (A1).** The `ShortCode` brand, `Parsed<T>` results, and type tests that lock the API's types in place.
+- **Classes, decorators and resources (A2).** An erasable `HttpError` class; decorators and `using` were not needed here, which is also a lesson.
+- **Declarations and libraries (A3).** A hand-written `platform.d.mts`, and four referenced projects built with `tsc -b`.
+- **Compiling, bundling and shipping (A4).** Erasable code that Node runs from source, a compiled browser client, and a build that doubles as the CI type check.
+
+The expert level goes underneath and around this. Its first module looks inside the compiler: how `tsc` parses, binds and checks, what changed in the native TypeScript 7, and how to find slow types. The second explores the type system in depth: where it is unsound, exactly when one type is assignable to another, how inference decides, and how to design APIs that make misuse a compile error. The third is TypeScript at scale: monorepos, compiler upgrades, raising strictness in a large codebase, types at runtime boundaries, and a full type-safety review of this app.
