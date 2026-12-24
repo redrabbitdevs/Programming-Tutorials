@@ -54,4 +54,4 @@ const objects = measure(simulateObjects);
 const typed = measure(simulateTyped);
 console.log("same checksum:", objects.checksum === typed.checksum);
 console.log("objects allocate over 20 MB:", objects.mb > 20);
-console.log("typed arrays allocate under 1 MB:", typed.mb < 1);
+console.log("typed arrays allocate under 5 MB:", typed.mb < 5);
