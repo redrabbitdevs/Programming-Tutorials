@@ -1,0 +1,294 @@
+---
+language: typescript
+level: advanced
+module: Compiling, bundling and shipping
+order: 18
+title: Strip, compile or bundle?
+description: Run the same TypeScript app with Node's type stripping, with tsc output, with an esbuild bundle and with tsx, and choose a pipeline by what each one checks, reads and accepts.
+minVersion: "5.7"
+objectives:
+  - Run one app through four pipelines and compare the results
+  - Explain why only `tsc` reports type errors, and where to run it
+  - Fix code that one-file-at-a-time tools cannot handle
+  - Know what `import defer` needs from the runtime or bundler
+estimatedMinutes: 40
+fundamentals: []
+---
+
+There are several ways to get from `.ts` files to a running program, and they differ in more than speed. This lesson runs one small app through each and records what happens. The versions used are TypeScript 7.0.2, Node 26, esbuild 0.28.2 and tsx 4.23.16:
+
+```bash frame="terminal"
+npm install -D typescript@7.0.2 esbuild@0.28.2 tsx@4.23.16
+```
+
+## The app
+
+Two files under `src/`, in a package with `"type": "module"`:
+
+```ts title="format.ts"
+export function bar(label: string, value: number): string {
+  return `${label.padEnd(6)} ${"#".repeat(value)} ${value}`;
+}
+```
+
+The entry point:
+
+```ts title="main.ts"
+import { bar } from "./format.ts";
+
+const votes: Record<string, number> = { tea: 5, coffee: 7, water: 2 };
+
+for (const [drink, count] of Object.entries(votes)) {
+  console.log(bar(drink, count));
+}
+```
+
+```text
+tea    ##### 5
+coffee ####### 7
+water  ## 2
+```
+
+All four pipelines below print exactly this.
+
+## 1. Strip: node
+
+```bash frame="terminal"
+node src/main.ts
+```
+
+Node removes the types and runs what is left. It does **not** check types and does not read `tsconfig.json` ([Node.js TypeScript docs](https://nodejs.org/api/typescript.html)), so options such as `paths` have no effect. It accepts only erasable syntax, and import paths must name the `.ts` file. Nothing is written to disk. It is ideal for scripts, tools and servers that you run from source.
+
+## 2. Compile: tsc
+
+```bash frame="terminal"
+npx tsc
+node dist/main.js
+```
+
+With the `tsconfig.json` from [publishing a package](../publishing-typed-packages/) (minus declarations), `tsc` checks the whole program and writes one `.js` file per `.ts` file, rewriting `./format.ts` to `./format.js`. That last step needs `rewriteRelativeImportExtensions`, from TypeScript 5.7. It accepts every TypeScript construct, including the non-erasable ones from [the previous lesson](../non-erasable-features/). Use it for published packages and anything that needs declaration files.
+
+`tsc --noCheck` emits the same files without checking, as in [isolatedDeclarations](../isolated-declarations/).
+
+## 3. Bundle: esbuild
+
+```bash frame="terminal"
+npx esbuild src/main.ts --bundle --platform=node --format=esm \
+  --outfile=out/app.js
+node out/app.js
+```
+
+esbuild follows the imports and writes everything into one file, here 260 bytes:
+
+```js title="out/app.js"
+// src/format.ts
+function bar(label, value) {
+  return `${label.padEnd(6)} ${"#".repeat(value)} ${value}`;
+}
+
+// src/main.ts
+var votes = { tea: 5, coffee: 7, water: 2 };
+for (const [drink, count] of Object.entries(votes)) {
+  console.log(bar(drink, count));
+}
+```
+
+It removes types without checking them, handles enums and other non-erasable syntax, and reads some `tsconfig.json` options, such as `paths`. Bundling pays off for browsers ([JavaScript bundlers](../../../javascript/advanced/bundlers/)), for a CLI shipped as one file, and for serverless functions where start-up time matters.
+
+## 4. Run with tsx
+
+```bash frame="terminal"
+npx tsx src/main.ts
+```
+
+tsx runs TypeScript directly, like Node, but transforms it with esbuild first, so enums and namespaces work too. Node 26 removed its own `--experimental-transform-types`, which did the same, so tsx is the usual choice for running non-erasable code without a build.
+
+## What each one checks
+
+Only `tsc` knows the types. The other three remove them, so a type error does not stop them. With an enum and a wrong assignment:
+
+```ts title="size.ts"
+enum Size {
+  Small = 1,
+  Large = 3,
+}
+
+const label: string = Size.Large;
+console.log(label, Size[1]);
+```
+
+`tsx` and the esbuild output both print `3 Small`. `node` refuses the enum with `ERR_UNSUPPORTED_TYPESCRIPT_SYNTAX`. Only the check reports the actual bug:
+
+```text
+src/size.ts(6,7): error TS2322: Type 'Size' is not assignable to type 'string'.
+```
+
+| | node | tsc | esbuild | tsx |
+|---|---|---|---|---|
+| Checks types | no | yes | no | no |
+| Reads `tsconfig.json` | no | yes | some options | some options |
+| Non-erasable syntax | refused | yes | yes | yes |
+| Output | none | one `.js` per file | bundle | none |
+
+Whichever pipeline runs the code, run `tsc --noEmit` as well: in your editor, before each commit, and in CI (lesson 20).
+
+## Code that one-file tools get wrong
+
+Node, esbuild and tsx look at one file at a time. A file that re-exports a **type** as if it were a value cannot be handled that way: the tool cannot see in the other file that `Votes` is only a type.
+
+```ts title="sh_reexport.ts"
+export { Votes } from "./sh_types.ts";
+export { bar } from "./format.ts";
+```
+
+Node and tsx both fail when a program imports from this file. Here `use.ts` imports `bar` from it:
+
+```bash frame="terminal"
+node src/use.ts
+```
+
+```text
+SyntaxError: The requested module './sh_types.ts' does not provide an export named 'Votes'
+```
+
+The esbuild bundle happens to work, because bundling sees all files. The compiler flags the line, because the course config has `verbatimModuleSyntax`, which implies the `isolatedModules` rules:
+
+```text
+src/sh_reexport.ts(1,10): error TS1205: Re-exporting a type when 'verbatimModuleSyntax' is enabled requires using 'export type'.
+```
+
+Write `export type { Votes } from "./sh_types.ts";`. With these options on, code that passes `tsc` works in every pipeline above.
+
+## import defer
+
+`import defer * as heavy from "./heavy.ts"` <Since v="5.9" /> loads a module but runs it only when a property of `heavy` is first read. TypeScript type-checks it only with `--module esnext` or `preserve` (TS18060 otherwise), and does not rewrite it into anything older. The runtime must support it, and in December 2026 Node 26 does not: it stops with `SyntaxError: Unexpected token '*'`, unless started with V8's experimental `--js-defer-import-eval` flag. esbuild 0.28 refuses to bundle it ("Bundling with deferred imports is not supported unless they are external"). Until support arrives, a dynamic `import()` is the portable way to load code late, as the third exercise shows.
+
+## Common pitfalls
+
+- **Treating "it runs" as "it type-checks".** Three of the four pipelines run code with type errors.
+- **Expecting Node to use `tsconfig.json`.** It ignores the file entirely.
+- **Bundling a library for npm.** Publish `tsc` output with declarations; leave bundling to the application that uses it.
+- **Turning off `verbatimModuleSyntax` to silence TS1205.** The error is real for Node and tsx.
+
+## Exercises
+
+<Exercise title="Which pipeline notices?">
+
+This program forgets to convert its answers to numbers:
+
+```ts title="mistake.ts"
+import { bar } from "./format.ts";
+
+const answers = ["4", "2"];
+for (const [index, answer] of answers.entries()) {
+  console.log(bar(`q${index + 1}`, answer));
+}
+```
+
+Predict what `node`, `tsx`, the esbuild bundle and `tsc --noEmit` report, then check and fix it. Expected result: the three runners print `q1     #### 4` and `q2     ## 2` with no error; only `tsc` reports TS2345; the fixed program prints the same two lines.
+
+<Solution>
+
+`"#".repeat("4")` converts the string to a number, so the program happens to work, and only the type check sees the mistake. The fix converts explicitly:
+
+```ts title="ex_sh_mistake.ts"
+import { bar } from "./format.ts";
+
+const answers = ["4", "2"];
+for (const [index, answer] of answers.entries()) {
+  console.log(bar(`q${index + 1}`, Number(answer)));
+}
+```
+
+```text
+q1     #### 4
+q2     ## 2
+```
+
+</Solution>
+
+</Exercise>
+
+<Exercise title="A barrel that works everywhere">
+
+Write `votes.ts` with `type Votes = Record<string, number>` and `total(votes)`, and an `index.ts` that re-exports both. Import them from `index.ts` and print the total of `{ tea: 5, coffee: 7 }`. Expected result: `tsc --noEmit` reports nothing, and `node` prints `12`.
+
+<Solution>
+
+```ts title="votes.ts"
+export type Votes = Record<string, number>;
+
+export function total(votes: Votes): number {
+  return Object.values(votes).reduce((sum, n) => sum + n, 0);
+}
+```
+
+The type gets its own `export type` line:
+
+```ts title="index.ts"
+export type { Votes } from "./votes.ts";
+export { total } from "./votes.ts";
+```
+
+The program imports both through the barrel:
+
+```ts title="ex_sh_barrel.ts"
+import { total, type Votes } from "./index.ts";
+
+const votes: Votes = { tea: 5, coffee: 7 };
+console.log(total(votes));
+```
+
+```text
+12
+```
+
+</Solution>
+
+</Exercise>
+
+<Exercise title="Load a module late, portably">
+
+`heavy.ts` prints `heavy module evaluated` when it runs and exports `table = [1, 2, 3]`. Write a program that prints `start`, and only then loads `heavy.ts` with a dynamic `import()` and prints the length of `table`. Expected output: `start`, `heavy module evaluated`, `3`.
+
+<Solution>
+
+```ts title="heavy.ts"
+console.log("heavy module evaluated");
+export const table = [1, 2, 3];
+```
+
+`await import()` returns the module namespace, typed from `heavy.ts`:
+
+```ts title="ex_sh_lazy.ts"
+console.log("start");
+
+async function tableSize(): Promise<number> {
+  const heavy = await import("./heavy.ts");
+  return heavy.table.length;
+}
+
+console.log(await tableSize());
+```
+
+```text
+start
+heavy module evaluated
+3
+```
+
+Unlike `import defer`, this makes `tableSize` asynchronous. `import defer` loads the file up front and keeps property access synchronous; that is its point.
+
+</Solution>
+
+</Exercise>
+
+## Summary
+
+- `node` strips types: no checks, no `tsconfig.json`, erasable syntax only.
+- `tsc` checks and compiles every construct, one output file per input; it is the only type checker.
+- esbuild bundles and tsx runs code with esbuild; both handle non-erasable syntax without checking.
+- `verbatimModuleSyntax` (or `isolatedModules`) keeps code safe for one-file tools.
+- `import defer` (5.9) needs `module: esnext` or `preserve` and a runtime that supports it; Node 26 does not by default.
+
+Next: TypeScript in the browser, with a bundler.

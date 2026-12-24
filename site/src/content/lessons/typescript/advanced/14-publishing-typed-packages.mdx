@@ -1,0 +1,308 @@
+---
+language: typescript
+level: advanced
+module: Declarations and libraries
+order: 14
+title: Publishing a typed package
+description: Build a library to JavaScript and declaration files, describe its entry points with an exports map and types conditions, pack it, and install it in a second project.
+minVersion: "6.0"
+objectives:
+  - Configure `tsc` to emit JavaScript, `.d.ts` files and declaration maps
+  - Write an `exports` map with a `types` condition for each entry point
+  - Explain why a package must not ship only `.ts` files
+  - Check a package with `npm pack` and a consumer project before publishing
+estimatedMinutes: 45
+fundamentals: []
+---
+
+A package on npm is JavaScript. TypeScript users also need its types, and both have to be found through the same entry points. [Package authoring](../../../javascript/advanced/package-authoring/) covers the JavaScript side: `exports`, ESM-only packages and `npm pack`. This lesson adds the types, and uses a small library, `tiny-units`, built with tsc 7.0.2 and installed into a second project on Node 26.
+
+## The library
+
+Two source files under `src/`:
+
+```ts title="tiny-units/src/convert.ts"
+export type LengthUnit = "m" | "km" | "mi";
+
+const metres: Record<LengthUnit, number> = { m: 1, km: 1000, mi: 1609.344 };
+
+export function convert(
+  value: number,
+  from: LengthUnit,
+  to: LengthUnit,
+): number {
+  return (value * metres[from]) / metres[to];
+}
+```
+
+The main entry re-exports `convert` and its type, and adds `format`. `type LengthUnit` inside the braces is a [type-only import](../../beginner/type-only-imports/) for one name:
+
+```ts title="tiny-units/src/index.ts"
+import { convert, type LengthUnit } from "./convert.ts";
+
+export { convert, type LengthUnit };
+
+export function format(metres: number, unit: LengthUnit): string {
+  const value = convert(metres, "m", unit);
+  return `${value.toFixed(2)} ${unit}`;
+}
+```
+
+## Building JavaScript and declarations
+
+The configuration extends the one from [emitting JavaScript](../../intermediate/build-and-emit/) with `declarationMap`:
+
+```json title="tiny-units/tsconfig.json"
+{
+  "compilerOptions": {
+    "target": "es2025",
+    "module": "nodenext",
+    "rootDir": "src",
+    "outDir": "dist",
+    "declaration": true,
+    "declarationMap": true,
+    "sourceMap": true,
+    "rewriteRelativeImportExtensions": true,
+    "verbatimModuleSyntax": true,
+    "strict": true,
+    "types": []
+  },
+  "include": ["src"]
+}
+```
+
+`target: es2025` needs TypeScript 6.0 or later; 5.9 rejects it with TS6046. For each source file, `npx tsc` writes four files to `dist/`: the `.js`, its `.js.map`, the `.d.ts` and a `.d.ts.map`. The declaration map lets an editor's "go to definition" open `src/convert.ts` in the user's `node_modules`, instead of the `.d.ts`, so ship `src/` too. Here is `dist/index.d.ts`:
+
+```ts title="dist/index.d.ts"
+import { convert, type LengthUnit } from "./convert.ts";
+export { convert, type LengthUnit };
+export declare function format(metres: number, unit: LengthUnit): string;
+//# sourceMappingURL=index.d.ts.map
+```
+
+The `.js` file's import was rewritten to `./convert.js`. The `.d.ts` keeps `./convert.ts`, and the compiler resolves that to `convert.d.ts` beside it.
+
+## The package.json
+
+The [`exports` map](../../intermediate/module-resolution/) lists every entry point. Each entry gives two **conditions**: `types` for TypeScript and `default` for everyone else:
+
+```json title="tiny-units/package.json"
+{
+  "name": "tiny-units",
+  "version": "1.0.0",
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./convert": {
+      "types": "./dist/convert.d.ts",
+      "default": "./dist/convert.js"
+    }
+  },
+  "files": ["dist", "src"],
+  "scripts": { "prepack": "tsc" },
+  "devDependencies": { "typescript": "7.0.2" }
+}
+```
+
+Details that matter:
+
+- **Order.** Conditions are matched in the order written, and the first match wins ([Node.js conditional exports](https://nodejs.org/api/packages.html#conditional-exports)). Put `types` first: a resolver that stops at the first match would otherwise take `default` and never see it.
+- **No `require` condition.** The package is ESM-only. A CommonJS program on Node 22.12 or later can still `require("tiny-units")`, because Node loads ES modules from `require` when they have no top-level `await`.
+- **`files`** limits what is packed to the build output and the sources the declaration maps point at.
+- **`prepack`** builds the package whenever `npm pack` or `npm publish` runs, so a stale `dist/` is never published.
+
+Anything not listed in `exports` is private. `import "tiny-units/dist/convert.js"` fails in both tools: TS2307 "Cannot find module" from `tsc`, and `ERR_PACKAGE_PATH_NOT_EXPORTED` from Node.
+
+## Why not ship the .ts files?
+
+Node runs your own `.ts` files, so pointing `exports` at `./src/index.ts` is tempting. Node refuses it:
+
+```text
+Error [ERR_UNSUPPORTED_NODE_MODULES_TYPE_STRIPPING]: Stripping types is currently unsupported for files under node_modules, for "file:///home/you/app/node_modules/tiny-units/src/index.ts"
+```
+
+The consumer's `tsc` complains too, because your source uses options the consumer may not have set, such as `.ts` import paths (TS5097). Publish JavaScript and declarations; the sources are extra, for the declaration maps.
+
+## Pack and try it
+
+`npm pack` builds the package through `prepack` and writes the tarball that `npm publish` would upload:
+
+```bash frame="terminal"
+npm pack
+```
+
+The list it prints is the best last check (sizes trimmed):
+
+```text
+npm notice Tarball Contents
+npm notice dist/convert.d.ts
+npm notice dist/convert.d.ts.map
+npm notice dist/convert.js
+npm notice dist/convert.js.map
+npm notice dist/index.d.ts
+npm notice dist/index.d.ts.map
+npm notice dist/index.js
+npm notice dist/index.js.map
+npm notice package.json
+npm notice src/convert.ts
+npm notice src/index.ts
+npm notice total files: 11
+```
+
+Then install the tarball in a separate project. It has `"type": "module"` and a `tsconfig.json` with `module: nodenext` and `strict`:
+
+```bash frame="terminal"
+cd ../app
+npm install ../tiny-units/tiny-units-1.0.0.tgz
+```
+
+The program imports both entry points by package name:
+
+```ts title="app/main.ts"
+import { format } from "tiny-units";
+import { convert } from "tiny-units/convert";
+
+console.log(format(42_195, "km"));
+console.log(convert(26.2, "mi", "km").toFixed(1));
+```
+
+Check and run it:
+
+```bash frame="terminal"
+npx tsc --noEmit && node main.ts
+```
+
+```text
+42.20 km
+42.2
+```
+
+A separate project is the honest test. Inside the library's own folder, imports resolve to `src/`, and a broken `exports` map goes unnoticed.
+
+## Common pitfalls
+
+- **Testing only inside the library.** Check from a consumer, as above.
+- **Publishing without building.** `prepack` prevents it; so does checking the tarball list.
+- **Declarations that import dev-only types.** If a `.d.ts` mentions types from a package in `devDependencies`, users cannot resolve them. Such packages belong in `dependencies`.
+- **`skipLibCheck` hiding a broken `.d.ts`.** Check the consumer once with `--skipLibCheck false`.
+
+## Exercises
+
+<Exercise title="A new entry point">
+
+Add `src/temperature.ts` with `toKelvin(celsius)` and publish it as `tiny-units/temperature`. Pack, reinstall in `app`, and print `toKelvin(20)` from an import of `"tiny-units/temperature"`. Expected output: `293.15`.
+
+<Solution>
+
+```ts title="tiny-units/src/temperature.ts"
+export function toKelvin(celsius: number): number {
+  return celsius + 273.15;
+}
+```
+
+Add a third entry to `exports`:
+
+```json
+"./temperature": {
+  "types": "./dist/temperature.d.ts",
+  "default": "./dist/temperature.js"
+}
+```
+
+`tsc` builds the new file because `include` covers all of `src`. After `npm pack` and `npm install ../tiny-units/tiny-units-1.0.0.tgz`, the consumer's import type-checks and prints `293.15`. Without the `exports` entry, it fails with TS2307.
+
+</Solution>
+
+</Exercise>
+
+<Exercise title="Tests that are not shipped">
+
+Add `test/units.test.ts` to the library, importing from `../src/`. Test that `format(42_195, "km")` is `"42.20 km"` and `toKelvin(20)` is `293.15`, and add `"test": "node --test"`. Expected result: `npm test` reports `pass 2`, and `npm pack --dry-run` lists no file under `test/`.
+
+<Solution>
+
+```ts title="tiny-units/test/units.test.ts"
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { format } from "../src/index.ts";
+import { toKelvin } from "../src/temperature.ts";
+
+test("formats a marathon in km", () => {
+  assert.equal(format(42_195, "km"), "42.20 km");
+});
+
+test("converts to kelvin", () => {
+  assert.equal(toKelvin(20), 293.15);
+});
+```
+
+Node runs the test straight from the sources. The `files` field leaves `test/` out of the tarball, and `include: ["src"]` keeps it out of `dist/`.
+
+</Solution>
+
+</Exercise>
+
+<Exercise title="Check an exports map">
+
+Write `ex_pk_exports.ts`, which reads a `package.json` (default `fixture.json`) and prints, for each `exports` entry, `ok` when its first condition is `types`, `types is not first (<name> is)` otherwise, and `no types condition` for a plain string. Use this fixture:
+
+```json title="fixture.json"
+{
+  "name": "half-typed",
+  "exports": {
+    ".": { "types": "./dist/index.d.ts", "default": "./dist/index.js" },
+    "./utils": { "default": "./dist/utils.js", "types": "./dist/utils.d.ts" },
+    "./data": "./dist/data.js"
+  }
+}
+```
+
+Expected output: `.: ok`, `./utils: types is not first (default is)`, `./data: no types condition`.
+
+<Solution>
+
+```ts title="ex_pk_exports.ts"
+import { readFile } from "node:fs/promises";
+
+type Target = string | Record<string, string>;
+
+function describe(path: string, target: Target): string {
+  if (typeof target === "string") return `${path}: no types condition`;
+  const first = Object.keys(target)[0];
+  return first === "types"
+    ? `${path}: ok`
+    : `${path}: types is not first (${first} is)`;
+}
+
+const file = process.argv[2] ?? "fixture.json";
+const pkg = JSON.parse(await readFile(file, "utf8"));
+const exports: Record<string, Target> = pkg.exports ?? {};
+for (const [path, target] of Object.entries(exports)) {
+  console.log(describe(path, target));
+}
+```
+
+```text
+.: ok
+./utils: types is not first (default is)
+./data: no types condition
+```
+
+`Object.keys` keeps the order in which the JSON wrote the keys, as long as no key looks like an integer.
+
+</Solution>
+
+</Exercise>
+
+## Summary
+
+- Publish JavaScript plus `.d.ts` files; Node will not strip `.ts` files inside `node_modules`.
+- `declaration` and `declarationMap` emit the types and link them to the shipped sources.
+- Each `exports` entry gets a `types` condition, written first.
+- `prepack` builds the package; `npm pack` shows exactly what ships.
+- Test the tarball from a separate project before publishing.
+
+Next: `isolatedDeclarations`, which makes declaration files fast to produce.

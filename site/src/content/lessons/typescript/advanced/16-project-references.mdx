@@ -1,0 +1,296 @@
+---
+language: typescript
+level: advanced
+module: Declarations and libraries
+order: 16
+title: Project references and build mode
+description: Split a codebase into TypeScript projects with composite and references, build them in order with tsc -b, and let incremental builds skip work that is already done.
+minVersion: "5.7"
+objectives:
+  - Configure `composite` projects that reference each other
+  - Build and clean them with `tsc -b`, and read `--verbose` output
+  - Explain what makes a referenced project rebuild
+  - Recognise the errors for a missing reference
+estimatedMinutes: 40
+fundamentals: []
+---
+
+One `tsconfig.json` for a whole repository works until it does not: every check covers every file, and nothing stops the test helpers from being imported by production code. **Project references** split the code into several TypeScript projects. Each is checked and built on its own, in dependency order, and a project sees the others only through their declaration files.
+
+This lesson splits a small to-do app into `core` (the logic) and `cli` (the program). The exercises add `tests`.
+
+## The layout
+
+```text
+todo/
+  package.json            { "type": "module" }
+  tsconfig.base.json      options every project shares
+  tsconfig.json           the list of projects
+  src/core/tsconfig.json
+  src/core/todo.ts
+  src/cli/tsconfig.json
+  src/cli/main.ts
+```
+
+Each project writes to its own folder under `dist/`, so `dist/` mirrors `src/`. That keeps relative imports between projects valid after compiling, which matters for the next section.
+
+The logic lives in `core`:
+
+```ts title="src/core/todo.ts"
+export type Todo = { id: number; title: string; done: boolean };
+
+export function addTodo(list: readonly Todo[], title: string): Todo[] {
+  const id = list.length === 0 ? 1 : Math.max(...list.map((t) => t.id)) + 1;
+  return [...list, { id, title, done: false }];
+}
+
+export function complete(list: readonly Todo[], id: number): Todo[] {
+  return list.map((t) => (t.id === id ? { ...t, done: true } : t));
+}
+```
+
+The program imports it with a relative `.ts` path, as usual:
+
+```ts title="src/cli/main.ts"
+import { addTodo, complete, type Todo } from "../core/todo.ts";
+
+function show(list: readonly Todo[]): void {
+  for (const todo of list) {
+    console.log(`${todo.done ? "[x]" : "[ ]"} ${todo.id} ${todo.title}`);
+  }
+}
+
+let list = addTodo([], "write lesson");
+list = addTodo(list, "run tests");
+list = complete(list, 1);
+show(list);
+```
+
+`node src/cli/main.ts` runs it straight from the sources:
+
+```text
+[x] 1 write lesson
+[ ] 2 run tests
+```
+
+## The configuration
+
+The shared options go in a base file. `composite` is what makes a project referenceable:
+
+```json title="tsconfig.base.json"
+{
+  "compilerOptions": {
+    "target": "es2022",
+    "module": "nodenext",
+    "composite": true,
+    "rewriteRelativeImportExtensions": true,
+    "strict": true,
+    "types": ["node"]
+  }
+}
+```
+
+`composite` turns on `declaration`, because other projects read this one through its `.d.ts` files, and `incremental`, which saves the build state in a `.tsbuildinfo` file. It also requires every source file to be matched by `include` or `files`. With neither set, that means all files under the project's folder.
+
+Each project extends the base and names its output folder. `core` depends on nothing:
+
+```json title="src/core/tsconfig.json"
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "rootDir": ".",
+    "outDir": "../../dist/core"
+  }
+}
+```
+
+`cli` adds `references`, a list of the projects it imports from:
+
+```json title="src/cli/tsconfig.json"
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "rootDir": ".",
+    "outDir": "../../dist/cli"
+  },
+  "references": [{ "path": "../core" }]
+}
+```
+
+The root `tsconfig.json` has no files of its own (`"files": []`), only references, so a single command builds everything:
+
+```json title="tsconfig.json"
+{
+  "files": [],
+  "references": [{ "path": "src/core" }, { "path": "src/cli" }]
+}
+```
+
+`rewriteRelativeImportExtensions` turns `../core/todo.ts` into `../core/todo.js`, which is correct only because `dist/cli` and `dist/core` sit side by side, like their sources. It needs TypeScript 5.7 or later.
+
+## Build mode
+
+`tsc -b` (or `--build`) reads the references, sorts the projects and builds each one that is out of date. `--verbose` says why:
+
+```bash frame="terminal"
+npx tsc -b --verbose
+```
+
+```text
+05:32:58 AM - Projects in this build:
+    * src/core/tsconfig.json
+    * src/cli/tsconfig.json
+    * tsconfig.json
+
+05:32:58 AM - Project 'src/core/tsconfig.json' is out of date because output file 'dist/core/tsconfig.tsbuildinfo' does not exist
+
+05:32:58 AM - Building project 'src/core/tsconfig.json'...
+
+05:32:58 AM - Project 'src/cli/tsconfig.json' is out of date because output file 'dist/cli/tsconfig.tsbuildinfo' does not exist
+
+05:32:58 AM - Building project 'src/cli/tsconfig.json'...
+```
+
+`dist/core` now holds `todo.js`, `todo.d.ts` and `tsconfig.tsbuildinfo`, and `node dist/cli/main.js` prints the same two lines as before. Run the build again and nothing is compiled: both projects are reported as "up to date".
+
+What triggers a rebuild depends on what changed:
+
+- **A file in `cli`**: only `cli` is rebuilt.
+- **A change to `core` that changes its declarations**, such as a new export: `core` is rebuilt, then `cli`, because "output 'dist/cli/tsconfig.tsbuildinfo' is older than input 'dist/core/todo.d.ts'".
+- **A change inside a function body in `core`**: `core` is rebuilt, but `cli` is "up to date with .d.ts files from its dependencies". Its dependency's interface did not change, so there is nothing to check again.
+
+That last rule is where most of the time is saved in a large repository.
+
+Two more commands. `npx tsc -b --clean` deletes the outputs the build wrote, leaving empty folders. `npx tsc -b --builders 2` <Since v="7.0" /> builds up to two independent projects at the same time; `--builders` is new in the native compiler, and 6.0 rejects it with TS5072.
+
+## When a reference is missing
+
+The reference is not decoration. Remove it from `src/cli/tsconfig.json`, and the `cli` project tries to compile `core`'s source file as its own:
+
+```bash frame="terminal"
+npx tsc -b --pretty false
+```
+
+```text
+src/cli/main.ts(1,46): error TS6059: File '/home/you/todo/src/core/todo.ts' is not under 'rootDir' '/home/you/todo/src/cli'. 'rootDir' is expected to contain all source files.
+src/cli/main.ts(1,46): error TS6307: File '/home/you/todo/src/core/todo.ts' is not listed within the file list of project '/home/you/todo/src/cli/tsconfig.json'. Projects must list all files or use an 'include' pattern.
+```
+
+(Each error also has a second line saying why the file is an ES module.) Both errors mean the same thing: a project imported a file it does not own and has no reference to. That is the boundary at work. With references, a test helper cannot be imported from production code unless someone adds a reference on purpose, in a file reviewers will see.
+
+## Common pitfalls
+
+- **Running plain `tsc -p` on the root.** It has `"files": []`, so it checks nothing. Use `tsc -b`.
+- **Building one project with `tsc -p`.** `npx tsc -p src/cli` does not build `core` first. If `core` has no output yet, it fails with TS6305, "Output file '.../dist/core/todo.d.ts' has not been built from source file".
+- **Mismatched layouts.** If `dist/cli` and `dist/core` are not arranged like `src/cli` and `src/core`, the rewritten relative imports point at missing files at run time, although the build succeeds.
+- **Circular references.** Two projects cannot reference each other. Move the shared part into a third project.
+
+## Exercises
+
+<Exercise title="A tests project">
+
+Add `src/tests` as a third project that references `core` only, with a `todo.test.ts` that checks that a new todo gets the highest id plus one, and that `complete` marks only the matching todo. Add it to the root references. Expected result: `npx tsc -b --verbose` builds three projects, and `node --test dist/tests/` reports `pass 2`.
+
+<Solution>
+
+The project's `tsconfig.json` is like `cli`'s, with its own output folder:
+
+```json title="src/tests/tsconfig.json"
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "rootDir": ".",
+    "outDir": "../../dist/tests"
+  },
+  "references": [{ "path": "../core" }]
+}
+```
+
+The tests:
+
+```ts title="src/tests/todo.test.ts"
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { addTodo, complete } from "../core/todo.ts";
+
+test("numbers new todos after the highest id", () => {
+  const list = addTodo([{ id: 7, title: "old", done: true }], "new");
+  assert.equal(list[1]?.id, 8);
+});
+
+test("completes only the matching todo", () => {
+  const list = complete(addTodo(addTodo([], "a"), "b"), 2);
+  assert.deepEqual(list.map((t) => t.done), [false, true]);
+});
+```
+
+Then add `{ "path": "src/tests" }` to the root `tsconfig.json`. `node --test src/tests/` also runs the tests from the sources, without building.
+
+</Solution>
+
+</Exercise>
+
+<Exercise title="A new module in core">
+
+Add `src/core/stats.ts` with `summary(list)`, which returns `"<done> of <total> done"`, and a second program `src/cli/report.ts` that adds `plan` and `build`, completes the first, and prints the summary. Expected result: `npx tsc -b --verbose` rebuilds `core` and then `cli`, and `node dist/cli/report.js` prints `1 of 2 done`.
+
+<Solution>
+
+```ts title="src/core/stats.ts"
+import type { Todo } from "./todo.ts";
+
+export function summary(list: readonly Todo[]): string {
+  const done = list.filter((todo) => todo.done).length;
+  return `${done} of ${list.length} done`;
+}
+```
+
+The second program:
+
+```ts title="src/cli/report.ts"
+import { summary } from "../core/stats.ts";
+import { addTodo, complete } from "../core/todo.ts";
+
+const list = complete(addTodo(addTodo([], "plan"), "build"), 1);
+console.log(summary(list));
+```
+
+```text
+1 of 2 done
+```
+
+`cli` is rebuilt because it has a new file, and because `core` has a new declaration file.
+
+</Solution>
+
+</Exercise>
+
+<Exercise title="Predict the rebuild">
+
+After a full build, change only the body of `addTodo` in `core`, for example to store `title.trim()` instead of `title`. Predict what `npx tsc -b --verbose` reports for each project, then run it. Expected result: `core` is built; `cli` is "up to date with .d.ts files from its dependencies" and only has its timestamps updated.
+
+<Solution>
+
+The tail of the output:
+
+```text
+05:33:08 AM - Building project 'src/core/tsconfig.json'...
+05:33:08 AM - Project 'src/cli/tsconfig.json' is up to date with .d.ts files from its dependencies
+05:33:08 AM - Updating output timestamps of project 'src/cli/tsconfig.json'...
+```
+
+`todo.d.ts` came out identical, so nothing `cli` depends on changed. Now add an exported constant to `todo.ts` and run it again: this time both projects are built.
+
+</Solution>
+
+</Exercise>
+
+## Summary
+
+- A `composite` project emits declarations and a `.tsbuildinfo`, and must own all its files.
+- `references` declare which projects a project may import from; the root lists them all with `"files": []`.
+- `tsc -b` builds in dependency order and skips what is up to date; `--verbose` says why.
+- A dependent rebuilds only when its dependencies' declarations change.
+- `--builders` (7.0) builds independent projects in parallel; `--clean` removes outputs.
+
+This completes the declarations and libraries module. Next: TypeScript that needs a compiler, and how to migrate it.

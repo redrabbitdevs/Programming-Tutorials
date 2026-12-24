@@ -1,0 +1,303 @@
+---
+language: typescript
+level: advanced
+module: Compiling, bundling and shipping
+order: 20
+title: TypeScript in CI
+description: Run the type check on every change, make it fail the build, pin the compiler version, cache incremental state, and turn tsc output into annotations a reviewer sees.
+minVersion: "5.0"
+objectives:
+  - Add a type-check job that fails on any error
+  - Pin the TypeScript version and explain why a range is risky
+  - Cache `.tsbuildinfo` to make repeated checks faster
+  - Turn `tsc` output into review annotations and summaries
+estimatedMinutes: 35
+fundamentals: []
+---
+
+Every pipeline from [strip, compile or bundle](../strip-vs-compile/) runs code with type errors, and an editor only shows errors to the person who opens the file. The type check has to run somewhere nobody can skip: in **continuous integration**, on every push and pull request. [Testing at scale](../../../javascript/advanced/testing-at-scale/) set up a GitHub Actions workflow for JavaScript tests. This lesson adds TypeScript to it.
+
+## The check script
+
+Give the check a name in `package.json`, so developers and CI run the same command:
+
+```json title="package.json"
+{
+  "type": "module",
+  "scripts": {
+    "check": "tsc --noEmit",
+    "test": "node --test"
+  },
+  "devDependencies": {
+    "typescript": "7.0.2"
+  }
+}
+```
+
+For a project with [references](../project-references/), use `tsc -b` instead; it checks every project in order. If the build emits anyway, the check can be the build: `tsc` without `--noEmit`.
+
+## Failing the build
+
+A CI step fails when its command exits with a non-zero code. `tsc` uses three:
+
+| Exit code | Meaning |
+|---|---|
+| 0 | no errors |
+| 1 | errors, nothing written (with `--noEmit`, or `noEmitOnError`) |
+| 2 | errors, but output was written anyway |
+
+So `npm run check` fails the job on any type error, with no extra flags. Here it runs with output piped, as in CI:
+
+```bash frame="terminal"
+npm run check
+echo "exit code: $?"
+```
+
+```text
+> check
+> tsc --noEmit
+
+src/b.ts(1,14): error TS2322: Type 'number' is not assignable to type 'string'.
+exit code: 1
+```
+
+Exit code 2 is the trap: a build script that ignores it ships JavaScript from code that does not type-check. Set `noEmitOnError` for release builds, as in [emitting JavaScript](../../intermediate/build-and-emit/).
+
+## The workflow
+
+```yaml title=".github/workflows/check.yml"
+name: check
+on: [push, pull_request]
+jobs:
+  types:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 26
+          cache: npm
+      - run: npm ci
+      - run: npx tsc -v
+      - run: npm run check
+      - run: npm test
+```
+
+`npm ci` installs exactly what `package-lock.json` records, and fails if it does not match `package.json`. `cache: npm` keeps npm's download cache between runs. `npx tsc -v` prints the compiler version into the log, which saves time when a check behaves differently in CI. Type-check once, on one Node version; the test matrix from the JavaScript lesson is about run-time behaviour, which types do not change.
+
+## Pin the compiler
+
+`npm install -D typescript` writes a range such as `"^7.0.2"`, which allows any later 7.x. Within a lock file that is fine until someone updates it. But each TypeScript minor version can report new errors, and can change defaults: in 7.1, the default `target` moved from `es2025` to `es2026`, which changes what some code type-checks against. Install an exact version instead, so a new compiler arrives in a deliberate change of its own:
+
+```bash frame="terminal"
+npm install -D -E typescript@7.0.2
+```
+
+`-E` (`--save-exact`) writes `"7.0.2"`. Pin `@types/node` the same way: it adds and removes declarations between versions too. Upgrade both in a pull request whose only change is the upgrade and its fixes.
+
+## Cache incremental state
+
+`incremental` makes `tsc` save what it learned in a `.tsbuildinfo` file, and reuse it next time for files that did not change. It works with `noEmit` too. Name the file so CI can cache it:
+
+```json title="tsconfig.json"
+{
+  "compilerOptions": {
+    "target": "es2022",
+    "module": "nodenext",
+    "noEmit": true,
+    "incremental": true,
+    "tsBuildInfoFile": ".cache/tsbuildinfo",
+    "strict": true,
+    "types": []
+  },
+  "include": ["src"]
+}
+```
+
+Measured on a generated project with 600 files, using `--extendedDiagnostics`, the first check took 0.27 s, and the second, with nothing changed, 0.07 s, with a check time of zero. TypeScript 7 is fast enough that small projects gain little; large ones gain more. On GitHub, store `.cache/` with the `actions/cache` action, keyed on the lock file and `tsconfig.json`, so a compiler or config change starts fresh. Add `.cache/` to `.gitignore`.
+
+TypeScript 7 also checks files in parallel. `--checkers` <Since v="7.0" /> sets how many checkers it runs per project, and `--singleThreaded` turns parallelism off, which helps when comparing timings on shared CI machines.
+
+## Errors a reviewer can see
+
+A failing job shows its log, but reviewers look at the diff. GitHub turns lines of the form `::error file=...,line=...::message` printed by a step into annotations on those lines of the pull request. When its output is not a terminal, as in CI, `tsc` prints one error per line, `file(line,col): error TScode: message`, which is easy to convert; the first exercise does it. `--pretty false` forces that form anywhere.
+
+## Common pitfalls
+
+- **`|| true` after the check.** It hides every failure. Fix the errors, or track known ones with `@ts-expect-error` and a comment.
+- **Checking only what the build touches.** Test files, scripts and configuration written in TypeScript must be in some `tsconfig.json`'s `include`, or nothing checks them.
+- **Trusting `skipLibCheck` blindly.** It speeds up checks by skipping `.d.ts` files, including your own. Fine in CI for dependencies, but run one check without it before publishing declarations.
+- **A cache key without the compiler version.** Reusing a `.tsbuildinfo` from another TypeScript version wastes the cache at best; key it on the lock file.
+
+## Exercises
+
+All three are small Node scripts, the kind a CI step runs. They read the sample output in `tsc-output.txt`:
+
+```text
+src/cart.ts(12,7): error TS2322: Type 'string' is not assignable to type 'number'.
+src/cart.ts(30,15): error TS2339: Property 'totl' does not exist on type 'Cart'.
+src/api/client.ts(4,10): error TS2305: Module '"./types.ts"' has no exported member 'Order'.
+```
+
+<Exercise title="Annotations">
+
+Write `ex_ci_annotate.ts`, which reads `tsc --pretty false` output from standard input and prints one `::error file=F,line=L,col=C::CODE message` line per error, ignoring other lines. Expected output for the sample: three lines, the first `::error file=src/cart.ts,line=12,col=7::TS2322 Type 'string' is not assignable to type 'number'.`
+
+<Solution>
+
+`text()` from `node:stream/consumers` reads all of standard input as a string.
+
+```ts title="ex_ci_annotate.ts"
+import { text } from "node:stream/consumers";
+
+const pattern = /^(.+)\((\d+),(\d+)\): error (TS\d+): (.*)$/;
+
+function annotate(output: string): string[] {
+  const result: string[] = [];
+  for (const entry of output.split("\n")) {
+    const match = pattern.exec(entry);
+    if (!match) continue;
+    const [, file, line, col, code, message] = match;
+    const where = `file=${file},line=${line},col=${col}`;
+    result.push(`::error ${where}::${code} ${message}`);
+  }
+  return result;
+}
+
+console.log(annotate(await text(process.stdin)).join("\n"));
+```
+
+Run it with the sample:
+
+```bash frame="terminal"
+node ex_ci_annotate.ts < tsc-output.txt
+```
+
+```text
+::error file=src/cart.ts,line=12,col=7::TS2322 Type 'string' is not assignable to type 'number'.
+::error file=src/cart.ts,line=30,col=15::TS2339 Property 'totl' does not exist on type 'Cart'.
+::error file=src/api/client.ts,line=4,col=10::TS2305 Module '"./types.ts"' has no exported member 'Order'.
+```
+
+In a workflow: `npx tsc --noEmit --pretty false | node ex_ci_annotate.ts`. A pipe takes the exit code of its last command, so add `set -o pipefail` to the step, or the job passes.
+
+</Solution>
+
+</Exercise>
+
+<Exercise title="A summary table">
+
+Write `ex_ci_summary.ts`, which prints a Markdown table of error counts per file, in the order the files first appear, and then the distinct error codes, sorted. Expected output for the sample: rows `| src/cart.ts | 2 |` and `| src/api/client.ts | 1 |`, then `codes: TS2305, TS2322, TS2339`.
+
+<Solution>
+
+One helper counts by either capture group; `1 | 2` restricts the argument to the two groups the pattern has:
+
+```ts title="ex_ci_summary.ts"
+import { text } from "node:stream/consumers";
+
+const pattern = /^(.+)\(\d+,\d+\): error (TS\d+):/;
+
+function countBy(output: string, group: 1 | 2): Map<string, number> {
+  const counts = new Map<string, number>();
+  for (const entry of output.split("\n")) {
+    const key = pattern.exec(entry)?.[group];
+    if (key) counts.set(key, (counts.get(key) ?? 0) + 1);
+  }
+  return counts;
+}
+
+const output = await text(process.stdin);
+console.log("| file | errors |\n|---|---|");
+for (const [file, count] of countBy(output, 1)) {
+  console.log(`| ${file} | ${count} |`);
+}
+console.log(`\ncodes: ${[...countBy(output, 2).keys()].sort().join(", ")}`);
+```
+
+Run it with the sample:
+
+```bash frame="terminal"
+node ex_ci_summary.ts < tsc-output.txt
+```
+
+```text
+| file | errors |
+|---|---|
+| src/cart.ts | 2 |
+| src/api/client.ts | 1 |
+
+codes: TS2305, TS2322, TS2339
+```
+
+On GitHub, append the output to the file named by `$GITHUB_STEP_SUMMARY`, and it appears on the run's summary page.
+
+</Solution>
+
+</Exercise>
+
+<Exercise title="Check the pins">
+
+Write `ex_ci_pins.ts`, which reads a `package.json` (default `ci-package.json`) and prints `pinned` or `range ` with each dev dependency's name and version, and sets exit code 1 when given `--fail` and any version is a range. Use this file:
+
+```json title="ci-package.json"
+{
+  "name": "shop",
+  "devDependencies": {
+    "@types/node": "26.6.6",
+    "typescript": "^7.0.2",
+    "esbuild": "~0.28.2"
+  }
+}
+```
+
+Expected output: `pinned @types/node 26.6.6`, `range  typescript ^7.0.2`, `range  esbuild ~0.28.2`; with `--fail`, the exit code is 1.
+
+<Solution>
+
+```ts title="ex_ci_pins.ts"
+import { readFile } from "node:fs/promises";
+
+type Manifest = { devDependencies?: Record<string, string> };
+
+const args = process.argv.slice(2);
+const file = args.find((arg) => !arg.startsWith("--")) ?? "ci-package.json";
+const manifest: Manifest = JSON.parse(await readFile(file, "utf8"));
+const exact = /^\d+\.\d+\.\d+$/;
+
+let ranges = 0;
+for (const [name, spec] of Object.entries(manifest.devDependencies ?? {})) {
+  const pinned = exact.test(spec);
+  if (!pinned) ranges += 1;
+  console.log(`${pinned ? "pinned" : "range "} ${name} ${spec}`);
+}
+if (args.includes("--fail") && ranges > 0) process.exitCode = 1;
+```
+
+Without `--fail`, it only reports:
+
+```bash frame="terminal"
+node ex_ci_pins.ts
+```
+
+```text
+pinned @types/node 26.6.6
+range  typescript ^7.0.2
+range  esbuild ~0.28.2
+```
+
+`process.exitCode` sets the code without stopping the program, so every line is still printed.
+
+</Solution>
+
+</Exercise>
+
+## Summary
+
+- Run `tsc --noEmit` (or `tsc -b`) in CI on every change; any non-zero exit fails the job.
+- Exit code 2 means "errors, but files written"; use `noEmitOnError` for release builds.
+- Pin `typescript` and `@types/node` to exact versions and upgrade them on purpose.
+- `incremental` with a named `tsBuildInfoFile` lets CI cache the check's state.
+- `--pretty false` output is easy to turn into annotations and summaries.
+
+Next: the project that combines the advanced level.

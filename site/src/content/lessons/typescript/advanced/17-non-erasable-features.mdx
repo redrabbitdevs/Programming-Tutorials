@@ -1,0 +1,390 @@
+---
+language: typescript
+level: advanced
+module: Compiling, bundling and shipping
+order: 17
+title: Non-erasable TypeScript
+description: Read the JavaScript that enums, const enums, namespaces, parameter properties and import = compile to, and migrate each one to erasable code without changing what the program does.
+minVersion: "5.8"
+objectives:
+  - Read the JavaScript `tsc` emits for each non-erasable construct
+  - Preserve run-time behaviour such as enum reverse mappings when migrating
+  - Explain why `const enum` and `isolatedModules` conflict
+  - Migrate a file until it passes `erasableSyntaxOnly`
+estimatedMinutes: 40
+fundamentals: []
+---
+
+[Erasable syntax](../../beginner/erasable-syntax/) listed the five TypeScript constructs that Node cannot strip, with a replacement for each. Older codebases are full of them, so you will read them and, sooner or later, migrate them. Both are easier once you have seen what the compiler turns them into: a migration is correct when the new code does what the emitted JavaScript did.
+
+The `ne_` examples are compiled, as Node refuses them. Their folder has this configuration, which is the course's without `erasableSyntaxOnly`:
+
+```json title="tsconfig.json"
+{
+  "compilerOptions": {
+    "target": "es2022",
+    "module": "nodenext",
+    "rewriteRelativeImportExtensions": true,
+    "strict": true,
+    "types": ["node"],
+    "outDir": "dist"
+  }
+}
+```
+
+Each is built with `npx tsc` and run as `node dist/<name>.js`.
+
+## enum
+
+A numeric enum and a string enum:
+
+```ts title="ne_enum.ts"
+enum Direction {
+  Up,
+  Down,
+}
+
+enum Level {
+  Info = "info",
+  Error = "error",
+}
+
+console.log(Direction.Down, Direction[1], Level.Error);
+console.log(Object.keys(Direction), Object.keys(Level));
+```
+
+Each enum becomes a variable and a function that fills it in. The numeric one is filled in **both directions**: `Direction["Up"] = 0`, and then `Direction[0] = "Up"`.
+
+```js title="dist/ne_enum.js"
+var Direction;
+(function (Direction) {
+    Direction[Direction["Up"] = 0] = "Up";
+    Direction[Direction["Down"] = 1] = "Down";
+})(Direction || (Direction = {}));
+var Level;
+(function (Level) {
+    Level["Info"] = "info";
+    Level["Error"] = "error";
+})(Level || (Level = {}));
+```
+
+The reverse mapping shows in the output, and so does its side effect: the numeric enum has four keys.
+
+```bash frame="terminal"
+node dist/ne_enum.js
+```
+
+```text
+1 Down error
+[ '0', '1', 'Up', 'Down' ] [ 'Info', 'Error' ]
+```
+
+The erasable version is an `as const` object and a union type with the same name ([enum alternatives](../../intermediate/enum-alternatives/)). If the code used `Direction[1]`, it needs a reverse table too, built here from the object:
+
+```ts title="er_enum.ts"
+const Direction = { Up: 0, Down: 1 } as const;
+type Direction = (typeof Direction)[keyof typeof Direction];
+
+const directionName = Object.fromEntries(
+  Object.entries(Direction).map(([name, value]) => [value, name]),
+) as Record<Direction, keyof typeof Direction>;
+
+function move(direction: Direction): string {
+  return `moving ${directionName[direction]}`;
+}
+
+console.log(Direction.Down, move(Direction.Down));
+console.log(Object.keys(Direction));
+```
+
+```text
+1 moving Down
+[ 'Up', 'Down' ]
+```
+
+Keep the **values**. If numbers from the enum were stored in a database or sent over the network, the object must map the same names to the same numbers. And look for code that iterates over the enum: `Object.keys(Direction)` gave four keys before and two now, which is a fix, but a change all the same.
+
+## const enum
+
+A `const enum` produces no object. The compiler replaces every use with the value:
+
+```ts title="ne_const_enum.ts"
+const enum Flag {
+  Read = 1,
+  Write = 2,
+}
+
+const mode = Flag.Read | Flag.Write;
+console.log(mode);
+```
+
+The emitted line keeps the names only as comments:
+
+```js title="dist/ne_const_enum.js"
+const mode = 1 /* Flag.Read */ | 2 /* Flag.Write */;
+console.log(mode);
+```
+
+To inline a value, the compiler must read the enum's declaration, which may be in another file. A tool that compiles one file at a time cannot. So with `isolatedModules`, using a const enum that comes from a `.d.ts` file is an error: TS2748, "Cannot access ambient const enums when 'isolatedModules' is enabled." The migration is the same `as const` object; the only cost is a property read instead of a literal.
+
+## namespace with values
+
+A namespace that contains values becomes the same pattern as an enum, an object filled in by a function:
+
+```ts title="ne_namespace.ts"
+namespace Geometry {
+  export const unit = "cm";
+  export function area(width: number, height: number): string {
+    return `${width * height} ${unit}²`;
+  }
+}
+
+console.log(Geometry.area(3, 4));
+```
+
+Inside the function, the bare `unit` became `Geometry.unit`:
+
+```js title="dist/ne_namespace.js"
+var Geometry;
+(function (Geometry) {
+    Geometry.unit = "cm";
+    function area(width, height) {
+        return `${width * height} ${Geometry.unit}²`;
+    }
+    Geometry.area = area;
+})(Geometry || (Geometry = {}));
+```
+
+Migrate it to a module, `geometry.ts`, and import it as `import * as Geometry from "./geometry.ts"`; the call sites stay the same. Two namespace blocks with the same name are merged into one object, so collect all of them into the module. A type-only namespace, as in [declaration merging](../declaration-merging/), needs no migration.
+
+## Parameter properties
+
+A constructor parameter with `public`, `private`, `protected` or `readonly` declares a field and assigns it:
+
+```ts title="ne_param.ts"
+class Point {
+  constructor(
+    public x: number,
+    private readonly y: number,
+  ) {}
+
+  toString(): string {
+    return `(${this.x}, ${this.y})`;
+  }
+}
+
+console.log(String(new Point(1, 2)));
+```
+
+The compiler adds the fields and the assignments:
+
+```js title="dist/ne_param.js"
+class Point {
+    x;
+    y;
+    constructor(x, y) {
+        this.x = x;
+        this.y = y;
+    }
+    toString() {
+        return `(${this.x}, ${this.y})`;
+    }
+}
+```
+
+The erasable class writes the same thing by hand. `private` can become a real `#` field:
+
+```ts title="er_param.ts"
+class Point {
+  x: number;
+  readonly #y: number;
+
+  constructor(x: number, y: number) {
+    this.x = x;
+    this.#y = y;
+  }
+
+  toString(): string {
+    return `(${this.x}, ${this.#y})`;
+  }
+}
+
+console.log(String(new Point(1, 2)));
+```
+
+```text
+(1, 2)
+```
+
+One trap: a field initializer that reads a parameter property, such as `area = this.width * 2`. With targets from ES2022, initializers run **before** the constructor body assigns `width`, and the compiler reports TS2729, "Property 'width' is used before its initialization." Older code built with `useDefineForClassFields: false` relied on the opposite order. Move such initializers into the constructor, after the assignments.
+
+## import = and export =
+
+In a `.cts` file, `import x = require("...")` and `export =` compile to plain CommonJS:
+
+```js title="dist/ne_paths.cjs"
+"use strict";
+const path = require("node:path");
+function extension(file) {
+    return path.extname(file);
+}
+module.exports = extension;
+```
+
+The erasable version of the file is a `.cjs` JavaScript file with a `.d.cts` declaration ([lesson 12](../declaration-files/)), or, better, an ES module with `import path from "node:path"` and `export default extension`. The last construct, an angle-bracket assertion such as `<string>input`, compiles to just `input`; write `input as string`.
+
+## Finding what is left
+
+With [`erasableSyntaxOnly`](../../beginner/erasable-syntax/) on, every remaining construct is TS1294. This file has four:
+
+```ts title="ne_legacy.ts"
+enum Status {
+  Active,
+  Blocked,
+}
+
+namespace Format {
+  export const prefix = "#";
+}
+
+class User {
+  constructor(public name: string) {}
+}
+
+const raw: unknown = 1;
+console.log(Status[<number>raw], Format.prefix, new User("ada").name);
+```
+
+The check lists them, one per construct:
+
+```bash frame="terminal"
+npx tsc --noEmit --pretty false
+```
+
+```text
+ne_legacy.ts(1,6): error TS1294: This syntax is not allowed when 'erasableSyntaxOnly' is enabled.
+ne_legacy.ts(6,11): error TS1294: This syntax is not allowed when 'erasableSyntaxOnly' is enabled.
+ne_legacy.ts(11,15): error TS1294: This syntax is not allowed when 'erasableSyntaxOnly' is enabled.
+ne_legacy.ts(15,20): error TS1294: This syntax is not allowed when 'erasableSyntaxOnly' is enabled.
+```
+
+Migrate one construct at a time, with the tests running after each step. When the check is clean, the build step can go, and `node` runs the sources.
+
+## Common pitfalls
+
+- **Dropping the reverse mapping.** Search for `EnumName[` with a number inside before replacing a numeric enum.
+- **Renumbering.** An enum without explicit values numbers its members from 0 in order. Write the numbers out in the object, especially when they are stored.
+- **Missing a merged namespace.** A namespace can be split across files; collect every part.
+- **Initializer order.** Field initializers that read constructor parameters change meaning; the compiler's TS2729 points at them.
+
+## Exercises
+
+All solutions run with `node` and pass `erasableSyntaxOnly`.
+
+<Exercise title="Migrate the legacy file">
+
+Rewrite `ne_legacy.ts` above without the four non-erasable constructs, keeping the output. Expected output: `Blocked # ada`.
+
+<Solution>
+
+The reverse lookup `Status[<number>raw]` needs a name table:
+
+```ts title="ex_ne_legacy.ts"
+const Status = { Active: 0, Blocked: 1 } as const;
+type Status = (typeof Status)[keyof typeof Status];
+const statusName: Record<Status, string> = { 0: "Active", 1: "Blocked" };
+
+const Format = { prefix: "#" } as const;
+
+class User {
+  name: string;
+
+  constructor(name: string) {
+    this.name = name;
+  }
+}
+
+const raw: unknown = 1;
+console.log(statusName[raw as Status], Format.prefix, new User("ada").name);
+```
+
+```text
+Blocked # ada
+```
+
+`raw as Status` is as unchecked as `<number>raw` was. In real code, check the value first.
+
+</Solution>
+
+</Exercise>
+
+<Exercise title="An enum with explicit values">
+
+Migrate `enum Priority { Low = 1, Normal = 2, High = 3 }`. The old code listed the values with `Object.values(Priority).filter((v) => typeof v === "number")`, and named a value with `Priority[value]`. Write `label(priority)` and print all values, then all labels. Expected output: `1 2 3 Low Normal High`.
+
+<Solution>
+
+Without the reverse mapping, `Object.values` returns only the numbers, so the filter is no longer needed:
+
+```ts title="ex_ne_priority.ts"
+const Priority = { Low: 1, Normal: 2, High: 3 } as const;
+type Priority = (typeof Priority)[keyof typeof Priority];
+
+function label(priority: Priority): string {
+  const entry = Object.entries(Priority).find(([, v]) => v === priority);
+  return entry ? entry[0] : "unknown";
+}
+
+const all: Priority[] = Object.values(Priority);
+console.log(all.join(" "), all.map(label).join(" "));
+```
+
+```text
+1 2 3 Low Normal High
+```
+
+</Solution>
+
+</Exercise>
+
+<Exercise title="An initializer that depends on the constructor">
+
+An old class, compiled with `useDefineForClassFields: false`, reads: `class Rect { area = this.width * this.height; constructor(public width: number, public height: number) {} }`. It printed `6` for `new Rect(2, 3).area`. Migrate it so that it still prints `6`.
+
+<Solution>
+
+```ts title="ex_ne_rect.ts"
+class Rect {
+  width: number;
+  height: number;
+  area: number;
+
+  constructor(width: number, height: number) {
+    this.width = width;
+    this.height = height;
+    this.area = width * height;
+  }
+}
+
+console.log(new Rect(2, 3).area);
+```
+
+```text
+6
+```
+
+Keeping `area = this.width * this.height` as a field initializer would compute it before `width` is set, giving `NaN`.
+
+</Solution>
+
+</Exercise>
+
+## Summary
+
+- Enums and namespaces with values compile to an object filled in by a function; numeric enums map both ways.
+- A `const enum` is inlined, which a one-file-at-a-time tool cannot do for ambient declarations (TS2748).
+- Parameter properties compile to fields and assignments; watch the initializer order.
+- `import =` and `export =` compile to `require` and `module.exports`; `<T>x` compiles to `x`.
+- Migrate one construct at a time until `erasableSyntaxOnly` reports nothing.
+
+Next: choosing between stripping, compiling and bundling.

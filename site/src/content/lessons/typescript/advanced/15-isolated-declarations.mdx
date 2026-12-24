@@ -1,0 +1,278 @@
+---
+language: typescript
+level: advanced
+module: Declarations and libraries
+order: 15
+title: isolatedDeclarations
+description: Make every exported type explicit enough that a declaration file can be written from one source file alone, and split building from type-checking with --noCheck.
+minVersion: "5.5"
+objectives:
+  - Explain why declaration emit normally needs the whole program
+  - Fix the errors `isolatedDeclarations` reports on exported values
+  - Tell `isolatedDeclarations` apart from `isolatedModules`
+  - Emit without checking using `--noCheck`, and check in a separate step
+estimatedMinutes: 35
+fundamentals: []
+---
+
+To write `area.d.ts`, the compiler must know the type of every export in `area.ts`. When an export has no annotation, that type is **inferred**, and inference can depend on other files and packages. So declaration emit normally runs the full type checker over the whole program, which is the slow part of a build.
+
+`isolatedDeclarations`, added in TypeScript 5.5, turns that around. It requires each export to be typed in a way that can be read from the file's own text, so a declaration file can be produced one file at a time, by `tsc` or by any other tool, in parallel and without checking. The price is a few more annotations.
+
+## Turning it on
+
+The option needs `declaration` (or `composite`). The examples in this lesson are compiled with this `tsconfig.json`:
+
+```json title="tsconfig.json"
+{
+  "compilerOptions": {
+    "target": "es2022",
+    "module": "nodenext",
+    "outDir": "dist",
+    "declaration": true,
+    "isolatedDeclarations": true,
+    "strict": true,
+    "types": []
+  }
+}
+```
+
+Here is a module with typical exports, written without thinking about declarations:
+
+```ts title="iso_before.ts"
+export const sides = 4;
+export const shapes = ["circle", "square"];
+
+export function area(radius: number) {
+  return Math.PI * radius * radius;
+}
+
+function double(value: number): number {
+  return value * 2;
+}
+
+export const big = double(10);
+```
+
+Compile it:
+
+```bash frame="terminal"
+npx tsc --pretty false
+```
+
+```text
+iso_before.ts(2,23): error TS9017: Only const arrays can be inferred with --isolatedDeclarations.
+iso_before.ts(5,10): error TS9013: Expression type can't be inferred with --isolatedDeclarations.
+iso_before.ts(12,14): error TS9010: Variable must have an explicit type annotation with --isolatedDeclarations.
+```
+
+Each error is a place where the type is not visible in the text:
+
+- `sides = 4` is fine: a literal's type is obvious.
+- `["circle", "square"]` could be `string[]` or a tuple, depending on rules the checker applies. Only an `as const` array is accepted as is.
+- `area` returns an arithmetic expression. Whether `Math.PI * ...` is a `number` depends on the declaration of `Math`, which lives in another file. TypeScript 7 points at the `return` expression (TS9013); 5.5 to 6.0 report TS9007 on the function name instead.
+- `big` comes from a function call, and only the checker knows what `double` returns.
+
+With `--pretty` (the default in a terminal), each error also suggests the fix, such as "Add a return type to the function declaration." Editors offer the same fixes as quick fixes.
+
+## The fixed module
+
+Add the types the errors ask for:
+
+```ts title="iso_geometry.ts"
+export const sides = 4;
+export const shapes: string[] = ["circle", "square"];
+
+export function area(radius: number): number {
+  return Math.PI * radius * radius;
+}
+
+function double(value: number): number {
+  return value * 2;
+}
+
+export const big: number = double(10);
+
+console.log(sides, shapes.length, area(1).toFixed(2), big);
+```
+
+The program is unchanged at run time. Compile it and run the output:
+
+```bash frame="terminal"
+npx tsc && node dist/iso_geometry.js
+```
+
+```text
+4 2 3.14 20
+```
+
+The declaration file is now a copy of the annotations, nothing more:
+
+```ts title="dist/iso_geometry.d.ts"
+export declare const sides = 4;
+export declare const shapes: string[];
+export declare function area(radius: number): number;
+export declare const big: number;
+```
+
+Notice what was **not** required. `double` is not exported, so it never appears in a declaration file and needs nothing. Only the public surface of a module is affected, which is also the part that most deserves explicit types: a change to an inferred return type can break your users without you noticing.
+
+## isolatedModules is a different promise
+
+The names are similar, the guarantees are not:
+
+| Option | Promise | Lets a tool... |
+|---|---|---|
+| `isolatedModules` | each file can be turned into **JavaScript** alone | strip or transpile one file at a time |
+| `isolatedDeclarations` | each file can be turned into a **`.d.ts`** alone | write declarations one file at a time |
+
+`isolatedModules` flags things like re-exporting a type without `export type`, because a single-file tool cannot know the name is only a type. [`verbatimModuleSyntax`](../../intermediate/tsconfig-in-depth/), which this course uses, implies the same restrictions. Lesson 18 shows what those tools do.
+
+## Building without checking: --noCheck
+
+Once declarations come from the text alone, a build has no need for the type checker. `--noCheck` <Since v="5.6" /> skips checking and only emits. Add a file with a type error next to the fixed module:
+
+```ts title="broken.ts"
+export const oops: number = "nope";
+```
+
+Build without checking, and look at the exit code:
+
+```bash frame="terminal"
+npx tsc --noCheck
+echo $?
+```
+
+```text
+0
+```
+
+`dist/` now holds `broken.js` and a `broken.d.ts` that says `oops: number`. The error surfaces only in a real check:
+
+```bash frame="terminal"
+npx tsc --noEmit --pretty false
+```
+
+```text
+broken.ts(1,14): error TS2322: Type 'string' is not assignable to type 'number'.
+```
+
+So `--noCheck` is a tool for splitting work: a fast build that produces files, and a separate check that must pass before anything ships. Used alone, it ships wrong types. `isolatedDeclarations` errors are still reported under `--noCheck`, because they are about emitting, not checking.
+
+## Common pitfalls
+
+- **Annotating everything.** Locals, private members and unexported functions need nothing. Fix only what the errors name.
+- **Annotating wider than intended.** `shapes: string[]` loses the element names an `as const` array would keep. Choose the type you want users to see.
+- **Shipping a `--noCheck` build unchecked.** Always pair it with `tsc --noEmit` in the same pipeline, as lesson 20 shows.
+- **Expecting it to speed up `tsc` alone.** The gain comes when declarations are emitted separately, in parallel or by other tools. A single full `tsc` run still checks everything.
+
+## Exercises
+
+All three solutions compile with the configuration above, and their output runs with `node`.
+
+<Exercise title="Fix a small library">
+
+Write `ex_id_stats.ts` with these exports: `labels`, an array of `"min"` and `"max"`; `range(values)`, which returns the minimum and maximum as a pair; `defaults`, the object `{ precision: 2, unit: "ms" }`; and `sample`, the array `[12, 7, 30]` with each value doubled by `map`. Make it pass `isolatedDeclarations` with the fewest changes, then print `min 14, max 60 ms` using `range(sample)`, `labels` and `defaults.unit`.
+
+<Solution>
+
+`defaults` needs nothing, because an object literal of literals is readable. The other three need a type:
+
+```ts title="ex_id_stats.ts"
+export const labels = ["min", "max"] as const;
+
+export function range(values: readonly number[]): [number, number] {
+  return [Math.min(...values), Math.max(...values)];
+}
+
+export const defaults = { precision: 2, unit: "ms" };
+
+export const sample: number[] = [12, 7, 30].map((value) => value * 2);
+
+const [low, high] = range(sample);
+console.log(`${labels[0]} ${low}, ${labels[1]} ${high}`, defaults.unit);
+```
+
+```text
+min 14, max 60 ms
+```
+
+Without the annotation on `range`, the array literal it returns is reported with TS9017, like `labels`.
+
+</Solution>
+
+</Exercise>
+
+<Exercise title="A class">
+
+Write a class `Counter` with a `count = 0` field, a public `increment(step = 1)` that adds the step, and a private `clamp(value)` that keeps the count at 10 or below. Annotate only what `isolatedDeclarations` requires. Call `increment(7)` twice and print the second result. Expected output: `10`.
+
+<Solution>
+
+```ts title="ex_id_counter.ts"
+export class Counter {
+  count = 0;
+
+  increment(step = 1): number {
+    this.count = this.clamp(this.count + step);
+    return this.count;
+  }
+
+  private clamp(value: number) {
+    return Math.min(value, 10);
+  }
+}
+
+const counter = new Counter();
+counter.increment(7);
+console.log(counter.increment(7));
+```
+
+```text
+10
+```
+
+Only `increment` needs a return type. The emitted declaration lists the private method as `private clamp;`, with no type, so its return type is never needed.
+
+</Solution>
+
+</Exercise>
+
+<Exercise title="Which ones need a type?">
+
+A configuration module exports `port = 8080`, `hosts = ["localhost", "127.0.0.1"] as const`, `config = { retries: 3, verbose: false }`, `startedAt = Date.now()`, and `label(host: string)`, which returns `` `${host}:${port}` ``. Predict which exports fail under `isolatedDeclarations`, then fix them and print every host's label, `config.retries` and `startedAt > 0`. Expected result: exactly one export needs a type; the output is `localhost:8080 127.0.0.1:8080 3 true`.
+
+<Solution>
+
+Only `startedAt` fails (TS9010): it is a function call. A template literal is always a `string`, so `label` needs no return type.
+
+```ts title="ex_id_config.ts"
+export const port = 8080;
+export const hosts = ["localhost", "127.0.0.1"] as const;
+export const config = { retries: 3, verbose: false };
+export const startedAt: number = Date.now();
+
+export function label(host: string) {
+  return `${host}:${port}`;
+}
+
+console.log(hosts.map(label).join(" "), config.retries, startedAt > 0);
+```
+
+```text
+localhost:8080 127.0.0.1:8080 3 true
+```
+
+</Solution>
+
+</Exercise>
+
+## Summary
+
+- `isolatedDeclarations` (5.5) requires exports whose types can be read from the file's text.
+- Literals, `as const` arrays and object literals of literals pass; calls, non-`const` arrays and most return expressions need annotations.
+- Only the exported surface is affected.
+- `isolatedModules` is about JavaScript output; `isolatedDeclarations` about `.d.ts` output.
+- `--noCheck` (5.6) emits without checking; always run `tsc --noEmit` as well.
+
+Next: splitting a codebase into projects that build in order.
