@@ -1,0 +1,302 @@
+---
+language: typescript
+level: expert
+module: The type system in depth
+order: 6
+title: Soundness and its holes
+description: Learn where TypeScript's type system deliberately lets wrong programs through, from any and assertions to unchecked indexing and stale narrowing, and which flags and habits close each hole.
+minVersion: "5.0"
+objectives:
+  - Define soundness and explain why TypeScript chose not to be sound
+  - Write programs that type-check and still crash, for each common hole
+  - Close holes with `unknown`, annotations, `noUncheckedIndexedAccess` and `exactOptionalPropertyTypes`
+  - Recognise the holes that no flag closes, and code around them
+estimatedMinutes: 40
+fundamentals: []
+---
+
+A type system is **sound** if every program it accepts has, at run time, values of the types it claimed. TypeScript is not, on purpose: "TypeScript's type system allows certain operations that can't be known at compile-time to be safe" ([Type Compatibility](https://www.typescriptlang.org/docs/handbook/type-compatibility.html)). The design trades some safety for working with real JavaScript and for not rejecting code that is fine in practice.
+
+That trade is fine if you know where the holes are. This lesson collects them. Each example type-checks with `strict` on and still fails when it runs. The examples catch the error and print it, so you can run each one with `node`.
+
+## any switches checking off
+
+A value of type `any` can go anywhere, and anything can be done to it. It does not stay contained: assign it to a typed variable and the wrong value now has a trusted type.
+
+```ts title="sh_any.ts"
+type Order = { id: number; total: number };
+
+const data: any = JSON.parse('{"id": 7, "total": "19.90"}');
+const order: Order = data;
+
+try {
+  console.log(order.total.toFixed(2));
+} catch (error) {
+  console.log(String(error));
+}
+```
+
+The JSON has a string where the type says number:
+
+```bash frame="terminal"
+node sh_any.ts
+```
+
+```text
+TypeError: order.total.toFixed is not a function
+```
+
+`JSON.parse`, `response.json()` and untyped libraries all produce `any`. Declare such values [`unknown`](../../intermediate/unknown-at-boundaries/) instead, and the assignment on line 4 becomes TS2322, "Type 'unknown' is not assignable to type 'Order'", until you check the data.
+
+## Assertions are promises you make
+
+`as` tells the checker to take your word. It rejects only assertions between types that do not overlap at all; anything plausible goes through:
+
+```ts title="sh_assert.ts"
+type User = { name: string; email: string };
+
+const draft = { name: "Ada" } as User;
+
+try {
+  console.log(draft.email.toLowerCase());
+} catch (error) {
+  console.log(String(error));
+}
+```
+
+`email` was never set:
+
+```bash frame="terminal"
+node sh_assert.ts
+```
+
+```text
+TypeError: Cannot read properties of undefined (reading 'toLowerCase')
+```
+
+An annotation, `const draft: User = { name: "Ada" }`, would have reported TS2741, "Property 'email' is missing". Prefer annotations and [`satisfies`](../../intermediate/satisfies-operator/), which check, over `as`, which does not.
+
+## The non-null assertion
+
+`!` after an expression removes `null` and `undefined` from its type. It is an assertion too, just shorter:
+
+```ts title="sh_bang.ts"
+const stock = new Map([["tea", 3]]);
+
+function count(item: string): number {
+  return stock.get(item)! + 1;
+}
+
+console.log(count("tea"));
+console.log(count("cake"));
+```
+
+This one does not even crash. `undefined + 1` is `NaN`, and the function's `number` type is technically true:
+
+```bash frame="terminal"
+node sh_bang.ts
+```
+
+```text
+4
+NaN
+```
+
+Write the missing case instead: `(stock.get(item) ?? 0) + 1`.
+
+## Indexing past the end
+
+With default settings, reading an array element or a property through an index signature gives the element type, as if the element were always there:
+
+```ts title="sh_index.ts"
+const words: string[] = [];
+
+const first = words[0];
+
+try {
+  console.log(first.toUpperCase());
+} catch (error) {
+  console.log(String(error));
+}
+```
+
+`first` is typed `string` and holds `undefined`:
+
+```bash frame="terminal"
+node sh_index.ts
+```
+
+```text
+TypeError: Cannot read properties of undefined (reading 'toUpperCase')
+```
+
+`noUncheckedIndexedAccess` adds `undefined` to every indexed read. It is not part of `strict`, because it makes ordinary loops noisier, but it closes this hole:
+
+```bash frame="terminal"
+npx tsc --noEmit --ignoreConfig --noUncheckedIndexedAccess --pretty false \
+  sh_index.ts
+```
+
+```text
+sh_index.ts(6,15): error TS18048: 'first' is possibly 'undefined'.
+```
+
+The flag does nothing for `sh_bang.ts`: `Map.get` already returns `T | undefined`, and `!` removes it again.
+
+## Holes no flag closes
+
+Some unsoundness is built into the rules and stays with every setting:
+
+- **Mutable arrays are covariant.** A `Circle[]` can be passed where a `Shape[]` is expected, and the function can push a square into it. [Variance](../../advanced/variance/) shows the same with `Animal[]` and `Dog[]`.
+- **Method parameters are bivariant.** A handler declared with method syntax accepts a function that needs more than it is given. The fix is property syntax, also in [variance](../../advanced/variance/).
+- **Narrowing survives function calls.** After `if (session.user !== null)`, a function call that sets `session.user = null` does not undo the narrowing. Checking every call for side effects would be too slow and too strict, so the checker assumes calls change nothing.
+- **Optional properties accept `undefined`.** `fontSize?: number` also allows an explicit `fontSize: undefined`, which then overwrites a default when objects are spread. `exactOptionalPropertyTypes` makes the two different, but like `noUncheckedIndexedAccess` it is not in `strict`.
+
+The exercises turn three of these into programs.
+
+## Living with the holes
+
+- Treat `any`, `as` and `!` as places where you take over the checker's job. Search for them in review; [typescript-eslint](../../intermediate/linting-typescript/) has rules such as `no-explicit-any` and `no-non-null-assertion` to flag them.
+- Check data at every boundary, then work with precise types inside.
+- Turn on `noUncheckedIndexedAccess` and `exactOptionalPropertyTypes` in new code, where the extra checks cost little.
+- Prefer `readonly` arrays in parameters you do not write to, and property syntax for callbacks.
+- Read a narrowed property into a local `const` before calling other code, so later checks use the local.
+
+## Common pitfalls
+
+- **Believing a passing build proves the types.** It proves they are consistent with each other. Values from outside, assertions and the holes above can still be wrong.
+- **Replacing `any` with `as`.** `data as Order` is no safer than an `any` assignment. Validate, then let narrowing produce the type.
+- **Using `!` to silence a "possibly undefined" error.** The error was right about the type; decide what should happen when the value is missing.
+
+## Exercises
+
+<Exercise title="A logout in the middle">
+
+Write a program with a `session` object whose `user` is `string | null`, a `logout()` function that sets it to `null`, and an `if (session.user !== null)` block that calls `logout()` and then reads `session.user.toUpperCase()`. It must type-check under `strict`. Expected output: `TypeError: Cannot read properties of null (reading 'toUpperCase')`.
+
+<Solution>
+
+```ts title="ex_sh_narrow.ts"
+type Session = { user: string | null };
+
+const session: Session = { user: "ada" };
+
+function logout(): void {
+  session.user = null;
+}
+
+if (session.user !== null) {
+  logout();
+  try {
+    console.log(session.user.toUpperCase());
+  } catch (error) {
+    console.log(String(error));
+  }
+}
+```
+
+```text
+TypeError: Cannot read properties of null (reading 'toUpperCase')
+```
+
+Inside the `if`, `session.user` is still narrowed to `string`. Copy it first (`const user = session.user;`) and use `user` after the call, and the program prints `ADA` instead.
+
+</Solution>
+
+</Exercise>
+
+<Exercise title="An undefined that overwrites">
+
+Merge a `Settings` object (`theme: string`, `fontSize: number`) with `changes` typed `{ theme?: string; fontSize?: number }` using spread, where `changes` contains `fontSize: undefined`, then call `settings.fontSize.toFixed(1)`. Expected output: `TypeError: Cannot read properties of undefined (reading 'toFixed')`, and with `--exactOptionalPropertyTypes` the declaration of `changes` reports TS2375.
+
+<Solution>
+
+```ts title="ex_sh_optional.ts"
+type Settings = { theme: string; fontSize: number };
+type Changes = { theme?: string; fontSize?: number };
+
+const defaults: Settings = { theme: "light", fontSize: 14 };
+const changes: Changes = { theme: "dark", fontSize: undefined };
+
+const settings: Settings = { ...defaults, ...changes };
+
+try {
+  console.log(settings.theme, settings.fontSize.toFixed(1));
+} catch (error) {
+  console.log(String(error));
+}
+```
+
+```text
+TypeError: Cannot read properties of undefined (reading 'toFixed')
+```
+
+A spread copies a property that is present with the value `undefined`. With the flag, `fontSize?: number` means "absent or a number", and `undefined` must be written into the type if it is allowed.
+
+</Solution>
+
+</Exercise>
+
+<Exercise title="A square among circles">
+
+Write a function `addUnitSquare(shapes: Shape[])` that pushes a square, pass it a `Circle[]`, then print each circle's `radius.toFixed(1)`. Then write a version that cannot break the caller's array. Expected output of the first: `circle 2.0`, then `TypeError: Cannot read properties of undefined (reading 'toFixed')`; of the second: `1 2`.
+
+<Solution>
+
+```ts title="ex_sh_array.ts"
+type Shape = { kind: string; area(): number };
+type Circle = Shape & { radius: number };
+
+function addUnitSquare(shapes: Shape[]): void {
+  shapes.push({ kind: "square", area: () => 1 });
+}
+
+const circles: Circle[] = [{ kind: "circle", radius: 2, area: () => 12.57 }];
+addUnitSquare(circles);
+
+try {
+  for (const circle of circles) {
+    console.log(circle.kind, circle.radius.toFixed(1));
+  }
+} catch (error) {
+  console.log(String(error));
+}
+```
+
+```text
+circle 2.0
+TypeError: Cannot read properties of undefined (reading 'toFixed')
+```
+
+The safe version takes a `readonly` array and returns a new one:
+
+```ts title="ex_sh_array_fixed.ts"
+type Shape = { kind: string; area(): number };
+type Circle = Shape & { radius: number };
+
+function withUnitSquare(shapes: readonly Shape[]): Shape[] {
+  return [...shapes, { kind: "square", area: () => 1 }];
+}
+
+const circles: Circle[] = [{ kind: "circle", radius: 2, area: () => 12.57 }];
+const all = withUnitSquare(circles);
+
+console.log(circles.length, all.length);
+```
+
+```text
+1 2
+```
+
+</Solution>
+
+</Exercise>
+
+## Summary
+
+- TypeScript is unsound by design; a passing check means the types agree, not that every value matches them.
+- `any`, `as` and `!` hand checking to you. Prefer `unknown`, annotations, `satisfies` and explicit handling of missing values.
+- `noUncheckedIndexedAccess` and `exactOptionalPropertyTypes` close two holes and are not part of `strict`.
+- Array covariance, method bivariance and narrowing across calls stay open; `readonly`, property-syntax callbacks and local copies work around them.
+
+Next: the exact rules the checker uses to decide whether one type is assignable to another.

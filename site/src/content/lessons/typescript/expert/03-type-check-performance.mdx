@@ -1,0 +1,358 @@
+---
+language: typescript
+level: expert
+module: Inside the compiler
+order: 3
+title: Type-checking performance
+description: Measure where tsc spends its time with --extendedDiagnostics and --generateTrace, find the type that makes a project slow, and fix it without losing safety.
+minVersion: "7.0"
+objectives:
+  - Read the counters and phase times of `--extendedDiagnostics`
+  - Record a trace with `--generateTrace` and find the slowest files in it
+  - Recognise large unions of object types as a common cause of slow checks
+  - Cut the work with `types`, `skipLibCheck` and simpler types, and know what each gives up
+estimatedMinutes: 45
+fundamentals: ["fundamentals/beginner/20-big-o"]
+---
+
+A slow type check is rarely slow everywhere. Usually one type, used in many places, makes the checker compare thousands of things each time. This lesson builds a project with that problem, measures it, finds it with a trace, and fixes it. The tools are flags of `tsc` 7.0.2; most also exist in 6.0, where the output has more lines.
+
+## A project that is slow on purpose
+
+Codes from `"000"` to `"999"` are a [template literal type](../../intermediate/template-literal-types/) of 1,000 members. `Row` turns them into 1,000 object types, one per code, with the code one level down:
+
+```ts title="row.ts"
+type Digit = "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9";
+export type Code = `${Digit}${Digit}${Digit}`;
+
+export type Row = { [C in Code]: { code: { value: C } } }[Code];
+
+export function save(row: Row): string {
+  return row.code.value;
+}
+```
+
+A generator writes a file with 1,000 calls to `save`:
+
+```ts title="make-calls.ts"
+import { writeFileSync } from "node:fs";
+
+const count = Number(process.argv[2] ?? "1000");
+const lines = ['import { save } from "./row.ts";', ""];
+
+for (let i = 0; i < count; i++) {
+  const code = String(i % 1000).padStart(3, "0");
+  lines.push(`save({ code: { value: "${code}" } });`);
+}
+
+writeFileSync("calls.ts", lines.join("\n") + "\n");
+console.log(`wrote ${count} calls to calls.ts`);
+```
+
+The project uses the course settings: `noEmit`, `strict`, `target: esnext`, `module: nodenext`, `rewriteRelativeImportExtensions` and `"types": ["node"]`.
+
+```bash frame="terminal"
+node make-calls.ts
+```
+
+```text
+wrote 1000 calls to calls.ts
+```
+
+## Step 1: measure
+
+`--extendedDiagnostics` runs a normal check and then prints what it cost:
+
+```bash frame="terminal"
+npx tsc --extendedDiagnostics
+```
+
+```text
+Files:              224
+Lines:           120290
+Identifiers:      96253
+Symbols:         166208
+Types:            91604
+Instantiations:  107378
+Memory used:    204377K
+Memory allocs:   911595
+Config time:     0.000s
+Parse time:      0.067s
+Bind time:       0.017s
+Check time:      2.309s
+Emit time:       0.000s
+Total time:      2.395s
+```
+
+Read it top to bottom:
+
+- **Files** and **Lines** are the size of the [program](../compiler-pipeline/). If they are far larger than your source, the time is going into libraries.
+- **Types** and **Instantiations** count the types the checker created and the generic types it filled in. They are the same on every run with the same settings, so they make better before-and-after numbers than times. (They depend on `--checkers`; see [the native compiler](../native-compiler/).)
+- The **times** follow the phases. Here almost everything is check time: 2.3 seconds for three short source files means something is expensive.
+
+In 7.0.2, `--diagnostics` prints the same list. 6.0's `--extendedDiagnostics` prints more, such as module resolution time and the size of the checker's caches. On this project its `Assignability cache size` is 1,030,181, which already hints at the cause.
+
+## Step 2: find it with a trace
+
+A trace records what the checker did and when. Give `--generateTrace` a folder:
+
+```bash frame="terminal"
+npx tsc --generateTrace trace
+ls trace
+```
+
+```text
+legend.json
+trace.json
+types_0.json
+types_1.json
+types_2.json
+types_3.json
+```
+
+`trace.json` is a list of events in the Chrome trace format, which [Perfetto](https://ui.perfetto.dev/) and the Performance panel of Chrome DevTools can open as a timeline. The `types_N.json` files describe the types each of the four checkers created. Neither format is stable between versions ([Performance wiki](https://github.com/microsoft/TypeScript/wiki/Performance#performance-tracing)).
+
+For a quick answer, a script is enough. Each file's check is a pair of events named `checkSourceFile`, a begin (`"ph": "B"`) and an end (`"ph": "E"`), with a time in microseconds and the file's path:
+
+```ts title="slowest.ts"
+import { readFileSync } from "node:fs";
+import { basename } from "node:path";
+
+type TraceEvent = {
+  name: string;
+  ph: string;
+  ts: number;
+  args?: { checkerId?: number; path?: string };
+};
+
+const file = process.argv[2] ?? "trace/trace.json";
+const events = JSON.parse(readFileSync(file, "utf8")) as TraceEvent[];
+const started = new Map<number, number>();
+const spent = new Map<string, number>();
+```
+
+Each checker checks one file at a time, so a begin event can be matched with the next end event of the same checker:
+
+```ts title="slowest.ts (continued)"
+for (const event of events) {
+  const { checkerId, path } = event.args ?? {};
+  if (event.name !== "checkSourceFile") continue;
+  if (checkerId === undefined || path === undefined) continue;
+  if (event.ph === "B") started.set(checkerId, event.ts);
+  if (event.ph === "E") {
+    const time = event.ts - (started.get(checkerId) ?? event.ts);
+    spent.set(path, (spent.get(path) ?? 0) + time);
+  }
+}
+```
+
+Then it prints the three slowest:
+
+```ts title="slowest.ts (continued)"
+const top = [...spent].sort((a, b) => b[1] - a[1]).slice(0, 3);
+for (const [path, micros] of top) {
+  const ms = (micros / 1000).toFixed(1).padStart(7);
+  console.log(`${ms} ms  ${basename(path)}`);
+}
+```
+
+The culprit is obvious:
+
+```bash frame="terminal"
+node slowest.ts
+```
+
+```text
+ 3904.3 ms  calls.ts
+  539.6 ms  lib.dom.d.ts
+   95.3 ms  http2.d.ts
+```
+
+Tracing slows the compiler down, so these times are higher than in step 1. Compare them with each other, not with an untraced run. Inside `trace.json`, the slow file's check also contains `structuredTypeRelatedTo` events, which mark comparisons between types.
+
+## Step 3: understand it
+
+Each call passes an object literal to a parameter of type `Row`, a union of 1,000 object types. To check it, TypeScript must find a member the object fits. When the members share a property whose type is a literal (a [discriminant](../../beginner/discriminated-unions/)), it can go straight to the right member. Here the literal sits inside `code`, so there is no discriminant at the top level, and the checker compares the object against the members one by one. 1,000 calls times up to 1,000 members is up to a million comparisons ([quadratic](../../../fundamentals/beginner/big-o/) in the size of the data).
+
+The [Performance wiki](https://github.com/microsoft/TypeScript/wiki/Performance#preferring-base-types-over-unions) warns about this: past a dozen or so members, unions of object types get expensive.
+
+## Step 4: fix it, and measure again
+
+Does each member need its own type? Here every member has the same shape, and nothing ties `value` to anything else. One object type with a union property says the same thing:
+
+```ts
+export type Row = { code: { value: Code } };
+```
+
+The same `--extendedDiagnostics` run on the same 1,000 calls:
+
+```text
+Types:            85596
+Instantiations:  101378
+Check time:      0.311s
+Total time:      0.392s
+```
+
+From 2.3 seconds to 0.3, and every call that was accepted before is still accepted, and every wrong code still rejected. When members **do** need to differ, the first exercise shows the other fix: move the literal to the top level, so it becomes a discriminant.
+
+## Smaller programs, fewer checks
+
+Two settings shrink the work regardless of your own types:
+
+- **`types`.** Since 6.0 it defaults to `[]`, and every name you add pulls in a whole package: `"types": ["node"]` added 127 files here (`@types/node` and `undici-types`). List only what the code uses.
+- **`skipLibCheck`.** It skips checking the contents of `.d.ts` files. Your code is still checked against them. On this project it takes the check of the library files to almost nothing. The cost is that errors inside declaration files, including your own handwritten ones, go unreported.
+
+`--generateCpuProfile` is accepted by 7.0.2 but writes no file: it was a profile of the JavaScript compiler. For the native compiler, `--pprofDir <folder>` writes Go CPU and memory profiles, which the `pprof` tool or [Speedscope](https://www.speedscope.app/) can read. You need them only when the trace does not explain the time.
+
+## Common pitfalls
+
+- **Timing a single run.** Times wander by 10% or more. Compare Types and Instantiations, or take the middle of three runs.
+- **Optimising before measuring.** Check time is often dominated by one file or one type. The trace tells you which; a guess usually does not.
+- **Adding `skipLibCheck` to hide a real conflict.** It also hides mistakes in your own `.d.ts` files. Keep a CI job that checks those without it, if you write declarations by hand.
+- **Keeping a huge union for documentation.** If every member has the same shape, write one type with union-typed properties.
+
+## Exercises
+
+<Exercise title="Keep the link, lose the cost">
+
+Here, `label` must match `code` (`"#007"` goes with `"007"`), so the members really differ:
+
+```ts
+export type Entry = {
+  [C in Code]: { item: { code: C; label: `#${C}` } };
+}[Code];
+```
+
+With 1,000 calls such as `add({ item: { code: "007", label: "#007" } })` the check takes about 2.4 seconds. Change `Entry` so that a mismatched label is still an error, and the check of 1,000 calls takes well under half the time. Expected result: about 0.37 seconds, and `add({ code: "123", label: "#124" })` is still rejected with TS2345.
+
+<Solution>
+
+Lift `code` and `label` to the top level, where `code` becomes a discriminant:
+
+```ts title="label-row.ts"
+type Digit = "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9";
+type Code = `${Digit}${Digit}${Digit}`;
+
+export type Entry = { [C in Code]: { code: C; label: `#${C}` } }[Code];
+
+export function add(entry: Entry): string {
+  return entry.label;
+}
+```
+
+A generator for the new call shape:
+
+```ts title="ex_pf_make.ts"
+import { writeFileSync } from "node:fs";
+
+const lines = ['import { add } from "./label-row.ts";', ""];
+
+for (let i = 0; i < 1000; i++) {
+  const code = String(i).padStart(3, "0");
+  lines.push(`add({ code: "${code}", label: "#${code}" });`);
+}
+
+writeFileSync("entries.ts", lines.join("\n") + "\n");
+console.log("wrote 1000 calls to entries.ts");
+```
+
+And a check that the link survives:
+
+```ts title="ex_pf_entries.ts"
+import { add } from "./label-row.ts";
+
+console.log(add({ code: "007", label: "#007" }));
+
+// @ts-expect-error the label must match the code
+add({ code: "123", label: "#124" });
+```
+
+```text
+#007
+```
+
+</Solution>
+
+</Exercise>
+
+<Exercise title="What the libraries cost">
+
+In the two-file project from [How tsc works](../compiler-pipeline/), measure `Files` and `Check time` three ways: as it is, with `"skipLibCheck": true`, and with `"types": []` instead of `["node"]`. Expected result: 222 files and about 0.45 seconds; 222 files and about 0 seconds; 95 files and about 0.25 seconds, and still no errors, because the code only uses `console`, which the DOM library declares.
+
+<Solution>
+
+Change one setting at a time and run `npx tsc --extendedDiagnostics | grep -E "^Files|Check time"`:
+
+```text
+Files:              222
+Check time:      0.434s
+Files:              222
+Check time:      0.000s
+Files:               95
+Check time:      0.251s
+```
+
+`skipLibCheck` keeps every file in the program but does not check declaration files, and here nearly all the work was declaration files. `"types": []` removes 127 files from the program. A program that uses `process` or `node:fs` needs `["node"]` back.
+
+</Solution>
+
+</Exercise>
+
+<Exercise title="Who did the work?">
+
+Write a script that reads the same `trace/trace.json` and adds up the `checkSourceFile` time of each checker, using `args.checkerId`, printed in checker order. Expected result, for the trace of the slow project: four lines, with one checker far busier than the others because it got `calls.ts`.
+
+<Solution>
+
+```ts title="ex_pf_checkers.ts"
+import { readFileSync } from "node:fs";
+
+type TraceEvent = {
+  name: string;
+  ph: string;
+  ts: number;
+  args?: { checkerId?: number };
+};
+
+const file = process.argv[2] ?? "trace/trace.json";
+const events = JSON.parse(readFileSync(file, "utf8")) as TraceEvent[];
+const busy = new Map<number, number>();
+const open = new Map<number, number>();
+
+for (const event of events) {
+  const id = event.args?.checkerId;
+  if (event.name !== "checkSourceFile" || id === undefined) continue;
+  if (event.ph === "B") open.set(id, event.ts);
+  if (event.ph === "E") {
+    const time = event.ts - (open.get(id) ?? event.ts);
+    busy.set(id, (busy.get(id) ?? 0) + time);
+  }
+}
+
+for (const [id, micros] of [...busy].sort((a, b) => a[0] - b[0])) {
+  console.log(`checker ${id}: ${(micros / 1000).toFixed(1)} ms`);
+}
+```
+
+```text
+checker 0: 319.8 ms
+checker 1: 654.3 ms
+checker 2: 3989.1 ms
+checker 3: 257.4 ms
+```
+
+A file is never split between checkers, so one expensive file sets the check time however many checkers there are. Splitting `calls.ts` into four files would let all four share the work, but fixing the type is better.
+
+</Solution>
+
+</Exercise>
+
+## Summary
+
+- Measure first: `--extendedDiagnostics` gives sizes, type counts and phase times; Types and Instantiations are stable numbers to compare.
+- `--generateTrace` records `checkSourceFile` and comparison events; a short script or Perfetto shows the slowest files.
+- Large unions of object types without a top-level discriminant make every check compare against every member.
+- Fix the type: one object type with union properties, or a top-level discriminant when members must differ.
+- `types` and `skipLibCheck` shrink the program and its checks; `--pprofDir` profiles the native compiler.
+
+Next: using the compiler from your own code.

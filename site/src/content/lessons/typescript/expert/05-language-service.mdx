@@ -1,0 +1,325 @@
+---
+language: typescript
+level: expert
+module: Inside the compiler
+order: 5
+title: The language service and editors
+description: See how an editor gets hovers, completions and errors from TypeScript over the Language Server Protocol, talk to tsc's language server from a script, and track down the usual reasons why the editor and tsc disagree.
+minVersion: "7.0"
+objectives:
+  - Explain what a language server is and how tsserver and TypeScript 7's server differ
+  - Send hover and diagnostic requests to `tsc --lsp` from a script
+  - Diagnose editor and CLI disagreements caused by projects, versions and defaults
+estimatedMinutes: 40
+fundamentals: []
+---
+
+Every red squiggle, hover and completion in your editor comes from the same checker as `tsc`, wrapped in a **language service**: a long-running process that keeps the program in memory, updates it as you type, and answers questions about a position in a file. This lesson looks at how that works, then at why the editor and `tsc` sometimes give different answers.
+
+## tsserver and the language server
+
+Up to 6.0, the language service ran in **tsserver**, a Node.js program shipped in the `typescript` package (`lib/tsserver.js`). It speaks its own JSON protocol, which the editor's TypeScript extension knows how to use.
+
+TypeScript 7 has no `tsserver`. The native `tsc` executable is also a language server that speaks the **Language Server Protocol** (LSP), the editor-neutral protocol that most languages use. You start it with `tsc --lsp --stdio`, an option `tsc --help` does not list. The port's status table describes it as "in progress", with "Nearly all features implemented" ([typescript-go README](https://github.com/microsoft/typescript-go/blob/main/README.md)).
+
+LSP is JSON-RPC over standard input and output. Each message is a header and a JSON body:
+
+```text
+Content-Length: 44
+
+{"jsonrpc":"2.0","id":3,"method":"shutdown"}
+```
+
+The client sends **requests** (with an `id`, expecting a response), and **notifications** (no `id`, no response). The server does the same in the other direction, for example to register for configuration changes.
+
+## A tiny client
+
+A client of about fifty lines is enough to ask the server what an editor asks. It starts the server and writes messages:
+
+```ts title="lsp-client.ts"
+import { spawn } from "node:child_process";
+import { readFileSync } from "node:fs";
+import { pathToFileURL } from "node:url";
+
+type Message = { id?: number | string; method?: string; result?: unknown };
+
+const server = spawn("npx", ["tsc", "--lsp", "--stdio"]);
+const waiting = new Map<number | string, (result: unknown) => void>();
+let nextId = 1;
+let buffer = Buffer.alloc(0);
+
+function write(message: object): void {
+  const body = JSON.stringify({ jsonrpc: "2.0", ...message });
+  const header = `Content-Length: ${Buffer.byteLength(body)}\r\n\r\n`;
+  server.stdin.write(header + body);
+}
+```
+
+A request gets a new `id` and a promise that the matching response will resolve:
+
+```ts title="lsp-client.ts (continued)"
+export function notify(method: string, params?: object): void {
+  write({ method, params });
+}
+
+export function request(method: string, params?: object): Promise<unknown> {
+  const id = nextId++;
+  write({ id, method, params });
+  return new Promise((done) => waiting.set(id, done));
+}
+```
+
+Incoming messages with both an `id` and a `method` are requests from the server. It waits for an answer before it goes on, so the client answers `null` to all of them. A message with only an `id` is a response:
+
+```ts title="lsp-client.ts (continued)"
+function handle(message: Message): void {
+  if (message.id === undefined) return;
+  if (message.method !== undefined) {
+    write({ id: message.id, result: null });
+  } else {
+    waiting.get(message.id)?.(message.result);
+    waiting.delete(message.id);
+  }
+}
+```
+
+Output arrives in chunks that do not line up with messages, so the client collects bytes until a whole message is there:
+
+```ts title="lsp-client.ts (continued)"
+server.stdout.on("data", (chunk: Buffer) => {
+  buffer = Buffer.concat([buffer, chunk]);
+  while (true) {
+    const end = buffer.indexOf("\r\n\r\n");
+    if (end < 0) return;
+    const header = buffer.toString("ascii", 0, end);
+    const start = end + 4;
+    const stop = start + Number(/Content-Length: (\d+)/.exec(header)?.[1]);
+    if (buffer.length < stop) return;
+    handle(JSON.parse(buffer.toString("utf8", start, stop)) as Message);
+    buffer = buffer.subarray(stop);
+  }
+});
+```
+
+Last, the conversation every editor has: `initialize`, then open a document by sending its text, and at the end `shutdown` and `exit`:
+
+```ts title="lsp-client.ts (continued)"
+export async function open(file: string): Promise<string> {
+  const uri = pathToFileURL(file).href;
+  const text = readFileSync(file, "utf8");
+  const rootUri = pathToFileURL(process.cwd()).href;
+  await request("initialize", { processId: null, rootUri, capabilities: {} });
+  notify("initialized", {});
+  notify("textDocument/didOpen", {
+    textDocument: { uri, languageId: "typescript", version: 1, text },
+  });
+  return uri;
+}
+
+export async function close(): Promise<void> {
+  await request("shutdown");
+  notify("exit");
+}
+```
+
+The editor sends the text, not just the file name. That is how it checks unsaved changes.
+
+## Asking for a hover
+
+The project is the two-folder layout below, with the course `tsconfig.json` and `"include": ["src"]`:
+
+```ts title="src/price.ts"
+const prices = new Map([
+  ["tea", 3],
+  ["cake", 5],
+]);
+
+export const total = [...prices.values()].reduce((sum, p) => sum + p, 0);
+console.log(total);
+```
+
+A hover is a request with a file and a position. LSP counts lines and characters from 0, so the script converts from the 1-based numbers editors display:
+
+```ts title="hover.ts"
+import { close, open, request } from "./lsp-client.ts";
+
+const [file = "src/price.ts", line = "1", column = "1"] = process.argv.slice(2);
+const uri = await open(file);
+
+const hover = await request("textDocument/hover", {
+  textDocument: { uri },
+  position: { line: Number(line) - 1, character: Number(column) - 1 },
+});
+const { contents } = hover as { contents: { value: string } };
+console.log(contents.value);
+await close();
+```
+
+Line 1, column 7 is `prices`:
+
+```bash frame="terminal"
+node hover.ts src/price.ts 1 7
+```
+
+```text
+const prices: Map<string, number>
+```
+
+That is the text your editor shows in its hover box. Completions, go-to-definition and rename are other requests of the same kind.
+
+## When the editor and tsc disagree
+
+The script `scripts/seed.ts` is not under `src`:
+
+```ts title="scripts/seed.ts"
+const rows = Number(process.argv[2] ?? "3");
+console.log(`seeding ${rows} rows`);
+```
+
+`npx tsc` reports nothing and exits with 0. Now ask the language server, as an editor would when you open the file. This script pulls the diagnostics for one document:
+
+```ts title="check.ts"
+import { close, open, request } from "./lsp-client.ts";
+
+type Diagnostic = {
+  range: { start: { line: number } };
+  code: number;
+  message: string;
+};
+
+const file = process.argv[2] ?? "scripts/seed.ts";
+const uri = await open(file);
+
+const report = await request("textDocument/diagnostic", {
+  textDocument: { uri },
+});
+const { items } = report as { items: Diagnostic[] };
+for (const d of items) {
+  console.log(`${file}:${d.range.start.line + 1} TS${d.code} ${d.message}`);
+}
+console.log(`${items.length} problem(s)`);
+await close();
+```
+
+The editor sees an error that `tsc` never mentions:
+
+```bash frame="terminal"
+node check.ts scripts/seed.ts
+```
+
+```text
+scripts/seed.ts:1 TS2591 Cannot find name 'process'. Do you need to install type definitions for node? Try `npm i --save-dev @types/node` and then add 'node' to the types field in your tsconfig.
+1 problem(s)
+```
+
+Both are right. `tsc` checks the program of `tsconfig.json`, and `seed.ts` is not in it, so it is not checked at all. The language server must say something about every open file, so for a file that no `tsconfig.json` includes it builds an **inferred project** with default options, and the default `types` is `[]`, so `process` is unknown.
+
+That is the first of the usual causes:
+
+- **A different project.** The file is outside `include`, or another `tsconfig.json` nearer to the file claims it. `npx tsc --explainFiles` tells you whether `tsc` sees the file and why ([How tsc works](../compiler-pipeline/)).
+- **A different TypeScript.** VS Code ships its own TypeScript and uses it unless you pick the workspace version with the "TypeScript: Select TypeScript Version" command ([VS Code docs](https://code.visualstudio.com/docs/typescript/typescript-compiling#_using-the-workspace-version-of-typescript)). Defaults changed in 6.0, so the same `tsconfig.json` can mean different things to two versions; the third exercise shows one.
+- **Different text.** The editor checks the unsaved buffer; `tsc` reads the disk.
+- **Different coverage.** The editor reports problems for open files; `tsc` checks every file in the program, so an error in a file you have not opened shows only on the command line.
+- **Plugins.** `compilerOptions.plugins` load only in the language service, never in `tsc`. They are JavaScript modules written against tsserver's API, which TypeScript 7 does not provide ([the compiler API](../compiler-api/)).
+
+## Common pitfalls
+
+- **Trusting the editor as the build.** CI runs `tsc`. A clean editor is not a passing build, and a red squiggle in an unsaved file is not a failing one.
+- **Scripts and config files outside every project.** Give them a project: add the folder to `include`, or put a small `tsconfig.json` next to them.
+- **"Restart the server" as the only fix.** It clears stale state, but if the cause is a version or a project boundary, the same errors come back.
+
+## Exercises
+
+<Exercise title="Give the script a project">
+
+Change the configuration so that `scripts/seed.ts` belongs to the project. Expected result: `node check.ts scripts/seed.ts` prints `0 problem(s)`, and `npx tsc --listFilesOnly | grep -v node_modules` lists both `src/price.ts` and `scripts/seed.ts`.
+
+<Solution>
+
+Add the folder to `include`:
+
+```json title="tsconfig.json"
+{
+  "compilerOptions": {
+    "noEmit": true,
+    "target": "esnext",
+    "module": "nodenext",
+    "rewriteRelativeImportExtensions": true,
+    "types": ["node"]
+  },
+  "include": ["src", "scripts"]
+}
+```
+
+Now the language server finds this `tsconfig.json` for `seed.ts`, with `"types": ["node"]`, and `tsc` checks the file too. If the scripts need other settings, give `scripts/` its own `tsconfig.json` and run `tsc -p scripts` in CI as well.
+
+</Solution>
+
+</Exercise>
+
+<Exercise title="Ask about a parameter">
+
+Use `hover.ts` to find the type of the callback parameter `p` on line 6 of `src/price.ts`. Count the column yourself. Expected output: `(parameter) p: number`.
+
+<Solution>
+
+`p` is the 56th character of line 6, inside `(sum, p)`:
+
+```bash frame="terminal"
+node hover.ts src/price.ts 6 56
+```
+
+```text
+(parameter) p: number
+```
+
+Column 68, the `p` in `sum + p`, is the same symbol and gives the same answer. Hovering `reduce` itself (column 43) returns the method's signature followed by its documentation comment. On a space between tokens the server returns `null`, and the script fails when it reads `contents`.
+
+</Solution>
+
+</Exercise>
+
+<Exercise title="Two versions, one tsconfig">
+
+A project has a `tsconfig.json` with only `noEmit`, `"target": "es2022"` and `"module": "nodenext"`, and this file:
+
+```ts
+export function label(item) {
+  return `#${item}`;
+}
+
+console.log(label(7));
+```
+
+Run `npx tsc --pretty false` with 7.0.2 and with `npx -p typescript@5.9.3 tsc --pretty false`, as if your editor had 5.9 built in. Then make both agree that the file is fine. Expected result: 7.0 reports TS7006 for `item` and 5.9 reports nothing; after the fix both exit with 0, and the file prints `#7`.
+
+<Solution>
+
+`strict` became the default in 6.0, so 7.0 checks with `noImplicitAny` and 5.9 does not. Write `"strict": true` in `tsconfig.json`, so the setting no longer depends on the version (5.9 now reports TS7006 too), then annotate the parameter:
+
+```ts title="ex_ls_label.ts"
+export function label(item: number): string {
+  return `#${item}`;
+}
+
+console.log(label(7));
+```
+
+```text
+#7
+```
+
+Better still, point the editor at the workspace's TypeScript, so both run the same compiler.
+
+</Solution>
+
+</Exercise>
+
+## Summary
+
+- A language service keeps the program in memory and answers position-based requests: hovers, completions, diagnostics, renames.
+- Up to 6.0 it is tsserver, with its own protocol; TypeScript 7's native `tsc --lsp --stdio` speaks the Language Server Protocol.
+- LSP messages are JSON-RPC with a `Content-Length` header; the server also sends requests that the client must answer.
+- Editor and `tsc` disagree when they check different projects, versions, text or files, or when plugins are involved.
+
+This completes the module on the compiler's inside. Next: the type system itself, starting with the places where it is unsound.

@@ -1,0 +1,318 @@
+---
+language: typescript
+level: expert
+module: The type system in depth
+order: 7
+title: Assignability in depth
+description: The rules the checker applies when a value meets a declared type, including structural comparison, excess property checks, weak types, the differences between object, {} and Object, and the top and bottom types.
+minVersion: "5.0"
+objectives:
+  - Distinguish assignability from subtyping, and explain where each is used
+  - Predict when an excess property check runs and when it does not
+  - Recognise weak types and error TS2559
+  - Choose between `object`, `{}`, `Object` and `unknown` for a parameter
+estimatedMinutes: 40
+fundamentals: []
+---
+
+"Type X is not assignable to type Y" is the most common TypeScript error, and its rules are more particular than "has the right properties". This lesson sets them out, so you can predict the answer before the compiler gives it.
+
+## Two relations
+
+The checker has more than one way to compare types. The two that matter are **subtyping** and **assignability**, and they "differ only in that assignment extends subtype compatibility with rules to allow assignment to and from `any`, and to and from `enum` with corresponding numeric values" ([Type Compatibility](https://www.typescriptlang.org/docs/handbook/type-compatibility.html#subtype-vs-assignment)). Assignments, arguments, return values, `implements` and `extends` all use assignability, so for everyday work it is the one that counts. The subtype relation shows up in places such as removing redundant members from a union.
+
+Both are **structural**: a type fits if it has the members the target needs, whatever it is called or where it was declared.
+
+## Extra properties are fine, usually
+
+A value with more properties than the target needs is assignable:
+
+```ts title="as_extra.ts"
+type Point = { x: number; y: number };
+
+const point3d = { x: 1, y: 2, z: 3 };
+const flat: Point = point3d;
+
+function show(p: Point): string {
+  return `(${p.x}, ${p.y})`;
+}
+
+console.log(show(flat), show(point3d));
+```
+
+`z` is ignored, and both calls work:
+
+```bash frame="terminal"
+node as_extra.ts
+```
+
+```text
+(1, 2) (1, 2)
+```
+
+## The excess property check
+
+Write the same object directly as a literal, and it is rejected:
+
+```ts title="as_excess.ts"
+type Point = { x: number; y: number };
+
+const start: Point = { x: 0, y: 0, z: 0 };
+console.log(start);
+```
+
+This is an extra rule on top of assignability, the **excess property check**:
+
+```bash frame="terminal"
+npx tsc --noEmit --ignoreConfig --pretty false as_excess.ts
+```
+
+```text
+as_excess.ts(3,36): error TS2353: Object literal may only specify known properties, and 'z' does not exist in type 'Point'.
+```
+
+The reasoning: a property written in a literal that goes straight into a typed place can never be read through that type, so it is almost certainly a typo or a misunderstanding. The check applies only to **fresh** object literals, those written directly at the assignment, argument or return. Once the object has been stored in a variable whose type was inferred, it is no longer fresh, and only the structural rule applies. That is why `show(point3d)` above passed.
+
+Some details:
+
+- A literal with a spread, `{ ...defaults, z: 1 }`, is still fresh, so `z` is still reported.
+- Against a union, a property is excess only if no member of the union has it. If the literal has a discriminant, such as `kind: "a"`, it is checked against the matching member alone.
+- When the misspelling is close to a real name, the error is TS2561 and ends with "Did you mean to write 'color'?".
+
+## Weak types
+
+A type whose properties are all optional, such as an options object, is a **weak type**. Almost anything has "all the required properties" of a weak type, because there are none. So TypeScript adds another rule: a value assigned to a weak type must share at least one property with it.
+
+```ts title="as_weak.ts"
+type Options = { retries?: number; verbose?: boolean };
+
+const fromFile = { retry: 3 };
+const options: Options = fromFile;
+console.log(options);
+```
+
+`fromFile` is not fresh, so there is no excess property check, but the weak type check still catches the misspelt name:
+
+```bash frame="terminal"
+npx tsc --noEmit --ignoreConfig --pretty false as_weak.ts
+```
+
+```text
+as_weak.ts(4,7): error TS2559: Type '{ retry: number; }' has no properties in common with type 'Options'.
+```
+
+The same rule rejects `const options: Options = 5`. The check gives up as soon as one property matches: `{ retry: 3, verbose: true }` in a variable is accepted, and the misspelt `retry` is silently ignored.
+
+## object, {} and Object
+
+Three types look like "any object", and they are not the same:
+
+- **`object`** is every non-primitive: objects, arrays, functions. It rejects strings, numbers, booleans, symbols, bigints, `null` and `undefined`.
+- **`{}`** is any value with no required members, which is every value except `null` and `undefined`. Primitives fit, because `(42).toString()` works.
+- **`Object`** is like `{}`, except that members named like the methods of `Object.prototype` must have compatible types.
+
+```ts title="as_objects.ts"
+const answer: {} = 42;
+const greeting: Object = "hello";
+const list: object = [1, 2, 3];
+
+const count: object = 42;
+const missing: {} = null;
+const odd: Object = { toString: 1 };
+
+console.log(answer, greeting, list, count, missing, odd);
+```
+
+The first three lines pass, the next three do not:
+
+```bash frame="terminal"
+npx tsc --noEmit --ignoreConfig --pretty false as_objects.ts
+```
+
+```text
+as_objects.ts(5,7): error TS2322: Type 'number' is not assignable to type 'object'.
+as_objects.ts(6,7): error TS2322: Type 'null' is not assignable to type '{}'.
+as_objects.ts(7,23): error TS2322: Type 'number' is not assignable to type '() => string'.
+```
+
+For "any value at all", use `unknown`. For "some non-primitive", use `object`. `{}` and `Object` rarely say what you mean.
+
+## Top and bottom
+
+`unknown` is the **top type**: every value is assignable to it, and it is assignable only to `unknown` and `any`. `never` is the **bottom type**: it is assignable to everything, and nothing except `never` is assignable to it. They are why an exhaustive `switch` can end with `const done: never = value` and why a parameter of type `unknown` accepts anything ([any, unknown and never](../../beginner/any-unknown-never/)).
+
+`any` is outside the order. It is assignable to everything and everything is assignable to it, except that `any` is not assignable to `never`. That double rule is what makes it the [biggest hole](../structural-typing-and-soundness/) in the system.
+
+## Functions
+
+A function type is assignable to another if:
+
+- each target parameter is assignable to the source's parameter in that position (parameters are compared in the opposite direction; see [variance](../../advanced/variance/));
+- the source has no more **required** parameters than the target provides; fewer is fine, because JavaScript ignores extra arguments;
+- the source's return type is assignable to the target's, and any return type is accepted when the target returns `void`.
+
+That is why `[1, 2].forEach((n) => list.push(n))` is accepted: `push` returns a number, but `forEach` wants a callback that returns `void`.
+
+## Common pitfalls
+
+- **Relying on the excess check for safety.** It catches typos only in fresh literals. A value built elsewhere and passed in gets the plain structural rule.
+- **`{}` as "an object".** It accepts `42` and `"text"`. Use `object` or a specific type.
+- **Assuming weak types catch every typo.** One correct property switches the check off for the rest.
+- **Annotating the variable, not the literal.** `const theme = {...}; apply(theme)` checks nothing extra. `satisfies Theme` on the literal keeps it fresh against `Theme`.
+
+## Exercises
+
+<Exercise title="Predict fifteen assignments">
+
+For each of these assignments, predict whether `tsc` accepts it. Then put `// @ts-expect-error` above each one you think fails, and check with `npx tsc --noEmit`. A wrong guess gives TS2578 (unused directive) or a real error. Expected result: six fail, nine pass, and the file prints `9 allowed, 6 rejected`.
+
+```ts
+type Point = { x: number; y: number };
+type Named = { name?: string; label?: string };
+const p3 = { x: 1, y: 2, z: 3 };
+const ro: readonly number[] = [1, 2];
+const u: unknown = null;
+
+const a1: Point = p3;
+const a2: Point = { x: 1, y: 2, z: 3 };
+const a3: {} = "text";
+const a4: object = "text";
+const a5: object = [1, 2];
+const a6: string = u;
+const a7: Named = {};
+const a8: Named = p3;
+const a9: Named = { name: "a" };
+const a10: number[] = ro;
+const a11: number[] = [...ro];
+const a12: (x: number) => void = () => {};
+const a13: () => void = (x: number) => {};
+const a14: { x: number } | { y: number } = { x: 1, y: 2 };
+const a15: unknown = a14;
+```
+
+<Solution>
+
+```ts title="ex_as_predict.ts"
+type Point = { x: number; y: number };
+type Named = { name?: string; label?: string };
+const p3 = { x: 1, y: 2, z: 3 };
+const ro: readonly number[] = [1, 2];
+const u: unknown = null;
+
+const a1: Point = p3;
+// @ts-expect-error excess property in a fresh object literal
+const a2: Point = { x: 1, y: 2, z: 3 };
+const a3: {} = "text";
+// @ts-expect-error a string is a primitive, not an object
+const a4: object = "text";
+const a5: object = [1, 2];
+// @ts-expect-error unknown is assignable only to unknown and any
+const a6: string = u;
+const a7: Named = {};
+// @ts-expect-error a weak type needs at least one shared property
+const a8: Named = p3;
+const a9: Named = { name: "a" };
+// @ts-expect-error a readonly array cannot become a mutable one
+const a10: number[] = ro;
+const a11: number[] = [...ro];
+const a12: (x: number) => void = () => {};
+// @ts-expect-error the target would call it without an argument
+const a13: () => void = (x: number) => {};
+const a14: { x: number } | { y: number } = { x: 1, y: 2 };
+const a15: unknown = a14;
+
+const allowed = [a1, a3, a5, a7, a9, a11, a12, a14, a15];
+console.log(`${allowed.length} allowed, 6 rejected`);
+```
+
+```text
+9 allowed, 6 rejected
+```
+
+`a14` passes because both `x` and `y` exist in some member of the union, so neither is excess.
+
+</Solution>
+
+</Exercise>
+
+<Exercise title="Catch the typo">
+
+This program prints `black 14`, although the user asked for red. Make the misspelling a compile error without annotating `userTheme` with `: Theme`, so its own type stays as precise as inferred. Expected result: TS2561 with "Did you mean to write 'color'?", and after fixing the name the program prints `red 14`.
+
+```ts
+type Theme = { color?: string; size?: number };
+
+function describe(theme: Theme): string {
+  return `${theme.color ?? "black"} ${theme.size ?? 12}`;
+}
+
+const userTheme = { colour: "red", size: 14 };
+console.log(describe(userTheme));
+```
+
+<Solution>
+
+`satisfies` checks the literal against `Theme` while it is still fresh:
+
+```ts title="ex_as_theme.ts"
+type Theme = { color?: string; size?: number };
+
+function describe(theme: Theme): string {
+  return `${theme.color ?? "black"} ${theme.size ?? 12}`;
+}
+
+const userTheme = { color: "red", size: 14 } satisfies Theme;
+console.log(describe(userTheme));
+```
+
+```text
+red 14
+```
+
+With `colour`, `tsc` reports `error TS2561: Object literal may only specify known properties, but 'colour' does not exist in type 'Theme'. Did you mean to write 'color'?`. The weak type check did not help in the original, because `size` matched.
+
+</Solution>
+
+</Exercise>
+
+<Exercise title="Only real objects">
+
+Write `countKeys(value)`, which returns `Object.keys(value).length`, with a parameter type that accepts arrays, plain objects and functions but rejects numbers and `null` at compile time. Prove the rejections with `// @ts-expect-error` in a function that is never called. Expected output: `2 3`, then `0`.
+
+<Solution>
+
+```ts title="ex_as_keys.ts"
+function countKeys(value: object): number {
+  return Object.keys(value).length;
+}
+
+console.log(countKeys([1, 2]), countKeys({ a: 1, b: 2, c: 3 }));
+console.log(countKeys(() => {}));
+
+export function neverCalled(): void {
+  // @ts-expect-error numbers are primitives
+  countKeys(42);
+  // @ts-expect-error null is not an object type
+  countKeys(null);
+}
+```
+
+```text
+2 3
+0
+```
+
+With `value: {}`, `countKeys(42)` would compile (and return 0), and the first directive would be unused. The rejected calls sit in a function nobody calls, because `countKeys(null)` would throw if it ran.
+
+</Solution>
+
+</Exercise>
+
+## Summary
+
+- Assignability is subtyping plus the special rules for `any` and numeric enums; it decides assignments, arguments and returns.
+- Types are compared structurally, and extra properties are allowed, except in fresh object literals, where the excess property check reports them.
+- A weak type (all properties optional) needs at least one property in common with the value.
+- `object` means non-primitive, `{}` means anything but `null` and `undefined`, `Object` adds checks on `Object.prototype` names; `unknown` is the top type and `never` the bottom.
+
+Next: how TypeScript infers type arguments, and how to steer it.

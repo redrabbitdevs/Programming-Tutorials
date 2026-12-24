@@ -1,0 +1,303 @@
+---
+language: typescript
+level: expert
+module: Inside the compiler
+order: 4
+title: The compiler API
+description: Use the TypeScript compiler from your own scripts to walk syntax trees and ask the checker about types, with the stable 6.0 API next to tsc 7, and know what TypeScript 7 offers instead.
+minVersion: "7.0"
+objectives:
+  - Explain why TypeScript 7 has no stable `ts.createProgram`, and keep tools working with the 6.0 API
+  - Parse a file and walk its syntax tree with `createSourceFile` and `forEachChild`
+  - Create a program and ask its checker for the types of exports
+  - Know where TypeScript 7's own API lives and why to wait before relying on it
+estimatedMinutes: 45
+fundamentals: []
+---
+
+Linters, code generators, documentation tools and codemods all need what `tsc` already knows: the [syntax tree](../compiler-pipeline/) of each file, and the type of each name. Up to 6.0 they got it from the **compiler API**, the functions exported by `import ts from "typescript"`. TypeScript 7 changes that.
+
+## What TypeScript 7 exports
+
+The 7.0 package's main entry point gives you a version number and nothing else:
+
+```bash frame="terminal"
+node -e 'import("typescript").then((m) => console.log(m.default))'
+```
+
+```text
+{ version: '7.0.2', versionMajorMinor: '7.0' }
+```
+
+The compiler is a Go program now ([the native compiler](../native-compiler/)), so the JavaScript objects that the old API handed out (nodes, symbols, types, the checker itself) no longer exist inside Node. The port's status table lists the API as "not ready" ([typescript-go README](https://github.com/microsoft/typescript-go/blob/main/README.md)). A script written for 6.0 still compiles to JavaScript, but `tsc` 7 rejects it with TS2339, "Property 'createProgram' does not exist", and at run time it fails on the first property it reads.
+
+That is why tools such as typescript-eslint still require TypeScript below 6.1 (see [linting TypeScript](../../intermediate/linting-typescript/)).
+
+## Both compilers in one project
+
+You can keep `tsc` 7 for checking and building, and install 6.0 next to it under another name with an npm alias:
+
+```bash frame="terminal"
+npm install -D typescript@7.0.2 typescript6@npm:typescript@6.0.3
+```
+
+`node_modules/typescript` is now 7.0.2, and `node_modules/typescript6` is 6.0.3, with its full API and its own declaration files. Scripts import it by that name. Both packages declare a `tsc` command; in this install `node_modules/.bin/tsc` links to `typescript`, so `npx tsc -v` prints 7.0.2. Check it after installing, because a 6.0 `tsc` would quietly check your project with the old compiler. `node_modules/.bin/tsserver` links to `typescript6`, since 7.0 has no `tsserver`.
+
+## Walking the syntax tree
+
+`createSourceFile` runs only the scanner and parser, so it is fast and needs no program. `forEachChild` visits a node's children:
+
+```ts title="ast.ts"
+import ts from "typescript6";
+
+const text = "const total = price * 2;";
+const source = ts.createSourceFile("demo.ts", text, ts.ScriptTarget.ESNext);
+
+function show(node: ts.Node, depth: number): void {
+  const kind = ts.SyntaxKind[node.kind];
+  console.log(`${"  ".repeat(depth)}${kind} "${node.getText(source)}"`);
+  ts.forEachChild(node, (child) => show(child, depth + 1));
+}
+
+show(source, 0);
+```
+
+The tree for one statement:
+
+```bash frame="terminal"
+node ast.ts
+```
+
+```text
+SourceFile "const total = price * 2;"
+  FirstStatement "const total = price * 2;"
+    VariableDeclarationList "const total = price * 2"
+      VariableDeclaration "total = price * 2"
+        Identifier "total"
+        BinaryExpression "price * 2"
+          Identifier "price"
+          AsteriskToken "*"
+          FirstLiteralToken "2"
+  EndOfFileToken ""
+```
+
+Two names look odd. `SyntaxKind` is a numeric enum, and some values have a second name that marks the start of a range: `FirstStatement` is `VariableStatement`, and `FirstLiteralToken` is `NumericLiteral`. Looking up a name by number returns whichever the enum defined last. Compare kinds with `node.kind === ts.SyntaxKind.VariableStatement`, or with the `ts.isVariableStatement(node)` functions, never by name.
+
+`price` is not declared anywhere, and nothing complains: the parser does not know about names or types. For those you need a program.
+
+## Asking the checker
+
+A **program** is the file set from the configuration plus everything imported; its **checker** answers questions about types. Here is a module to inspect:
+
+```ts title="src/shop.ts"
+export type Item = { name: string; price: number };
+
+export function total(items: Item[]): number {
+  return items.reduce((sum, item) => sum + item.price, 0);
+}
+
+export const discount = (amount: number, percent = 10) =>
+  amount * (1 - percent / 100);
+
+export function cheapest(items: Item[]) {
+  return items.toSorted((a, b) => a.price - b.price)[0];
+}
+
+export const currency = "EUR";
+```
+
+The script builds a program from one root file and finds the symbol that stands for the module itself:
+
+```ts title="list-exports.ts"
+import ts from "typescript6";
+
+const file = process.argv[2] ?? "src/shop.ts";
+const program = ts.createProgram([file], {
+  target: ts.ScriptTarget.ESNext,
+  module: ts.ModuleKind.NodeNext,
+  strict: true,
+});
+const checker = program.getTypeChecker();
+const source = program.getSourceFile(file);
+const moduleSymbol = source && checker.getSymbolAtLocation(source);
+if (!source || !moduleSymbol) throw new Error(`no module in ${file}`);
+```
+
+Then it asks for the module's exports, and prints each one whose type can be called:
+
+```ts title="list-exports.ts (continued)"
+for (const symbol of checker.getExportsOfModule(moduleSymbol)) {
+  const type = checker.getTypeOfSymbolAtLocation(symbol, source);
+  if (type.getCallSignatures().length === 0) continue;
+  console.log(`${symbol.name}: ${checker.typeToString(type)}`);
+}
+```
+
+The checker fills in what the source leaves out:
+
+```bash frame="terminal"
+node list-exports.ts
+```
+
+```text
+total: (items: Item[]) => number
+cheapest: (items: Item[]) => Item
+discount: (amount: number, percent?: number) => number
+```
+
+`discount`'s default value became an optional parameter, and `cheapest` got an inferred return type of `Item`, not `Item | undefined`, because `strict` alone does not turn on [`noUncheckedIndexedAccess`](../../intermediate/tsconfig-in-depth/). The order is the order of the checker's symbol table, not of the file.
+
+`createProgram` takes compiler options directly here. To use a project's `tsconfig.json`, read it with `ts.readConfigFile` and turn it into options and file names with `ts.parseJsonConfigFileContent`.
+
+## TypeScript 7's own API
+
+The 7.0 package does ship an API, under paths that say what to expect: `typescript/unstable/sync`, `typescript/unstable/async` and `typescript/unstable/ast`. It works differently from the old one. Its `API` class starts the native compiler as a separate process and talks to it; you ask for a snapshot of a project, and symbols and types are fetched from that process when you ask for them. Every call crosses a process boundary, so code written for 6.0's in-process objects does not port line by line.
+
+TypeScript 7.1 <Since v="7.1" /> moves these entry points to `typescript/sync` and `typescript/async`. Until your tools document support for TypeScript 7's API, the 6.0 alias is the dependable choice.
+
+## Common pitfalls
+
+- **Upgrading the one `typescript` package that tools import.** A linter or code generator that calls `ts.createProgram` breaks on 7.0. Give it 6.0 under an alias, or keep it on its own `typescript@6` install.
+- **Comparing `SyntaxKind` names.** Marker aliases such as `FirstStatement` replace the real names. Use the `ts.isX` functions.
+- **Using the checker for syntax questions.** Finding every `any` keyword needs only `createSourceFile`, which is far cheaper than a program.
+- **Two type-checkers that disagree.** If a script relies on 6.0 behaviour, such as union order, its output can differ from what 7.0 reports. Use it for analysis, and let `tsc` 7 decide whether the build passes.
+
+## Exercises
+
+<Exercise title="Find every any">
+
+Write `find-any.ts`, which parses a file (by default `src/legacy.ts`, below) without a program and prints the line and column of each `any` keyword. Expected output: three lines, `src/legacy.ts:1:38 any`, `src/legacy.ts:5:36 any` and `src/legacy.ts:8:24 any`.
+
+```ts title="src/legacy.ts"
+export function parse(text: string): any {
+  return JSON.parse(text);
+}
+
+export const cache: Record<string, any> = {};
+
+export function show(value: unknown): void {
+  console.log(value as any);
+}
+```
+
+<Solution>
+
+The fourth argument of `createSourceFile`, `true`, keeps parent links, which `getStart` needs:
+
+```ts title="find-any.ts"
+import { readFileSync } from "node:fs";
+import ts from "typescript6";
+
+const file = process.argv[2] ?? "src/legacy.ts";
+const text = readFileSync(file, "utf8");
+const source = ts.createSourceFile(file, text, ts.ScriptTarget.ESNext, true);
+
+function visit(node: ts.Node): void {
+  if (node.kind === ts.SyntaxKind.AnyKeyword) {
+    const start = node.getStart(source);
+    const { line, character } = source.getLineAndCharacterOfPosition(start);
+    console.log(`${file}:${line + 1}:${character + 1} any`);
+  }
+  ts.forEachChild(node, visit);
+}
+
+visit(source);
+```
+
+```text
+src/legacy.ts:1:38 any
+src/legacy.ts:5:36 any
+src/legacy.ts:8:24 any
+```
+
+Positions in the API are 0-based offsets; `getLineAndCharacterOfPosition` converts them, and the script adds 1 to match editors and `tsc`.
+
+</Solution>
+
+</Exercise>
+
+<Exercise title="The other exports">
+
+Change `list-exports.ts` into `list-values.ts`, which prints the exports of `src/shop.ts` that are values but not functions. Type aliases such as `Item` must not appear. Expected output: `currency: "EUR"`.
+
+<Solution>
+
+A symbol's `flags` say what it declares; `ts.SymbolFlags.Value` covers variables, functions, classes and enums, but not type aliases:
+
+```ts title="list-values.ts"
+import ts from "typescript6";
+
+const file = process.argv[2] ?? "src/shop.ts";
+const program = ts.createProgram([file], { strict: true });
+const checker = program.getTypeChecker();
+const source = program.getSourceFile(file);
+const moduleSymbol = source && checker.getSymbolAtLocation(source);
+if (!source || !moduleSymbol) throw new Error(`no module in ${file}`);
+
+for (const symbol of checker.getExportsOfModule(moduleSymbol)) {
+  if (!(symbol.flags & ts.SymbolFlags.Value)) continue;
+  const type = checker.getTypeOfSymbolAtLocation(symbol, source);
+  if (type.getCallSignatures().length > 0) continue;
+  console.log(`${symbol.name}: ${checker.typeToString(type)}`);
+}
+```
+
+```text
+currency: "EUR"
+```
+
+`currency` is a `const`, so its type is the literal `"EUR"`.
+
+</Solution>
+
+</Exercise>
+
+<Exercise title="Inferred return types">
+
+[isolatedDeclarations](../../advanced/isolated-declarations/) wants every exported function to state its return type. Write `inferred-returns.ts`, which lists the exported functions of `src/shop.ts` (declarations and arrow functions in `const`s) that have no return type annotation, with the type the checker inferred. Expected output: `cheapest returns Item` and `discount returns number`.
+
+<Solution>
+
+The AST says whether an annotation is there (`fn.type`); the checker says what was inferred:
+
+```ts title="inferred-returns.ts"
+import ts from "typescript6";
+
+const file = process.argv[2] ?? "src/shop.ts";
+const program = ts.createProgram([file], { strict: true });
+const checker = program.getTypeChecker();
+const source = program.getSourceFile(file);
+const moduleSymbol = source && checker.getSymbolAtLocation(source);
+if (!source || !moduleSymbol) throw new Error(`no module in ${file}`);
+
+for (const symbol of checker.getExportsOfModule(moduleSymbol)) {
+  const decl = symbol.valueDeclaration;
+  const fn = decl && ts.isVariableDeclaration(decl) ? decl.initializer : decl;
+  if (!fn || !ts.isFunctionLike(fn) || fn.type) continue;
+  const signature = checker.getSignatureFromDeclaration(fn);
+  if (!signature) continue;
+  const result = checker.getReturnTypeOfSignature(signature);
+  console.log(`${symbol.name} returns ${checker.typeToString(result)}`);
+}
+```
+
+```text
+cheapest returns Item
+discount returns number
+```
+
+`total` is skipped because it is annotated, and `currency` because its initializer is not a function.
+
+</Solution>
+
+</Exercise>
+
+## Summary
+
+- TypeScript 7.0's main export is only the version; the API is "not ready", and old scripts fail with TS2339.
+- Install 6.0 under an alias (`typescript6@npm:typescript@6.0.3`) for tools, and keep `tsc` 7 for builds.
+- `createSourceFile` and `forEachChild` give the syntax tree without types; compare kinds with `ts.isX` functions.
+- `createProgram` and its checker answer type questions: `getExportsOfModule`, `getTypeOfSymbolAtLocation`, `typeToString`.
+- TypeScript 7's API is in `typescript/unstable/*` (moving to `typescript/sync` and `typescript/async` in 7.1) and talks to a separate compiler process.
+
+Next: how editors use the compiler, and why they sometimes disagree with `tsc`.

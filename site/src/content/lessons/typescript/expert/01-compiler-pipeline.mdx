@@ -1,0 +1,300 @@
+---
+language: typescript
+level: expert
+module: Inside the compiler
+order: 1
+title: How tsc works
+description: Follow a file through the five phases of the TypeScript compiler, from scanner to emitter, and use tsc's own flags to see which files it reads and which phase reports each error.
+minVersion: "5.0"
+objectives:
+  - Name the five phases of the compiler and what each produces
+  - Explain why a file is in the program with `--explainFiles`
+  - Tell syntax, binding and type errors apart, and predict which ones stop a build
+  - Predict when `tsc` writes output despite errors, and the exit code it returns
+estimatedMinutes: 40
+fundamentals: ["fundamentals/beginner/17-trees-and-graphs"]
+---
+
+`tsc` looks like one step: source in, errors and JavaScript out. Inside, it is a pipeline of five phases, and most of what is confusing about the compiler (why a file you never imported is checked, why one error hides ten others, why JavaScript appears although the build "failed") makes sense once you know which phase is speaking.
+
+This lesson works with tsc 7.0.2. TypeScript 6.0 has the same phases; the [native compiler](../native-compiler/) reimplemented them in Go and runs some of them in parallel.
+
+## The five phases
+
+| Phase | Reads | Produces | Its errors |
+| --- | --- | --- | --- |
+| Scanner | characters | tokens | `TS1xxx` (unterminated string, invalid character) |
+| Parser | tokens | a syntax tree (AST) per file | `TS1xxx` (`')' expected`) |
+| Binder | the AST | symbols and scopes | duplicate declarations, strict-mode rules |
+| Checker | the AST and symbols | types, and the type errors | `TS2xxx` and most others |
+| Emitter | the checked program | `.js`, `.d.ts`, `.map` files | write and emit errors |
+
+The **scanner** and **parser** turn each file into an abstract syntax tree, a [tree](../../../fundamentals/beginner/trees-and-graphs/) whose nodes are declarations, statements and expressions. `const total = 1 + 2;` becomes a variable statement holding a declaration named `total`, whose initializer is a binary expression with two numeric literals. The parser never looks at types; it only needs the grammar.
+
+The **binder** walks each tree and creates a **symbol** for every declared name, recording which scope it belongs to and which declarations make it up. A symbol is how the checker later knows that `greet` in `main.ts` and `export function greet` in `greet.ts` are the same thing, and how [declaration merging](../../advanced/declaration-merging/) puts an interface's two halves together.
+
+The **checker** computes types and compares them. It is lazy: it works out a type only when something asks for it, either a check of a statement or another type that depends on it. It is also where nearly all compile time goes.
+
+The **emitter** strips the types (or transforms syntax the target does not support) and writes the output files.
+
+## The program
+
+The phases run over a **program**: the root files and every file they pull in. Here is a two-file project with the course settings:
+
+```json title="tsconfig.json"
+{
+  "compilerOptions": {
+    "noEmit": true,
+    "target": "esnext",
+    "module": "nodenext",
+    "rewriteRelativeImportExtensions": true,
+    "types": ["node"]
+  },
+  "include": ["src"]
+}
+```
+
+The source files:
+
+```ts title="src/main.ts"
+import { greet } from "./greet.ts";
+
+console.log(greet("Ada"));
+```
+
+`main.ts` imports the second file:
+
+```ts title="src/greet.ts"
+export function greet(person: string): string {
+  return `Hello, ${person}!`;
+}
+```
+
+Two source files, but count what the compiler reads:
+
+```bash frame="terminal"
+npx tsc --listFilesOnly | wc -l
+```
+
+```text
+222
+```
+
+`--listFilesOnly` prints every file in the program and stops before checking. Of the 222, 2 are yours. 93 are standard library declarations for ECMAScript and the DOM (`lib.es5.d.ts`, `lib.dom.d.ts` and so on, chosen by `target` and `lib`), 83 come from `@types/node`, and 44 from `undici-types`, which `@types/node` imports for `fetch`. With `@types/node` 26.6.6 and tsc 7.0.2 those are the exact numbers; other versions give others.
+
+`--explainFiles` says why each file is there. Its output is long, so keep only the source files and the three lines after each:
+
+```bash frame="terminal"
+npx tsc --explainFiles | grep -A3 "^src/"
+```
+
+```text
+src/greet.ts
+   Matched by include pattern 'src' in 'tsconfig.json'
+   Imported via "./greet.ts" from file 'src/main.ts'
+   File is ECMAScript module because 'package.json' has field "type" with value "module"
+src/main.ts
+   Matched by include pattern 'src' in 'tsconfig.json'
+   File is ECMAScript module because 'package.json' has field "type" with value "module"
+node_modules/@types/node/globals.typedarray.d.ts
+```
+
+The last line is simply the next file in the list. A file can have several reasons. `greet.ts` would still be in the program without the `include` pattern, because `main.ts` imports it. That is the usual answer to "why is this file being checked?": something imports it, or a type library references it. The entry for `@types/node` says which:
+
+```text
+node_modules/@types/node/index.d.ts
+   Entry point of type library 'node' specified in compilerOptions
+```
+
+## Which phase reported the error?
+
+Each phase stops a different kind of mistake. A syntax error comes from the parser:
+
+```ts title="cp_syntax.ts"
+const total = (1 + 2;
+console.log(total);
+```
+
+The parser expected a `)` and found `;`.
+
+```bash frame="terminal"
+npx tsc --noEmit --ignoreConfig --pretty false cp_syntax.ts
+```
+
+```text
+cp_syntax.ts(1,21): error TS1005: ')' expected.
+```
+
+A name declared twice in one scope is found by the binder, while it builds the scope's symbol table:
+
+```ts title="cp_duplicate.ts"
+let count = 1;
+let count = 2;
+console.log(count);
+```
+
+The binder reports it on both declarations:
+
+```bash frame="terminal"
+npx tsc --noEmit --ignoreConfig --pretty false cp_duplicate.ts
+```
+
+```text
+cp_duplicate.ts(1,5): error TS2451: Cannot redeclare block-scoped variable 'count'.
+cp_duplicate.ts(2,5): error TS2451: Cannot redeclare block-scoped variable 'count'.
+```
+
+And a type mismatch comes from the checker:
+
+```ts title="cp_types.ts"
+const total: number = "3";
+console.log(total * 2);
+```
+
+It is the familiar one:
+
+```bash frame="terminal"
+npx tsc --noEmit --ignoreConfig --pretty false cp_types.ts
+```
+
+```text
+cp_types.ts(1,7): error TS2322: Type 'string' is not assignable to type 'number'.
+```
+
+`--noCheck` <Since v="5.6" /> makes the split visible. It skips the semantic phase, which covers binding errors as well as type errors, but it still parses:
+
+```bash frame="terminal"
+npx tsc --noEmit --noCheck --ignoreConfig --pretty false cp_syntax.ts
+```
+
+```text
+cp_syntax.ts(1,21): error TS1005: ')' expected.
+```
+
+The same command on `cp_duplicate.ts` or `cp_types.ts` prints nothing and exits with 0. That is why [emit-only builds](../../advanced/isolated-declarations/) with `--noCheck` are fast: parsing is cheap, checking is not.
+
+## Errors, exit codes and output
+
+The emitter runs even when the checker found errors. JavaScript is still JavaScript, and the types are only advice. Compile `cp_types.ts` for real:
+
+```bash frame="terminal"
+npx tsc --ignoreConfig --pretty false --outDir out cp_types.ts
+echo $?
+```
+
+```text
+cp_types.ts(1,7): error TS2322: Type 'string' is not assignable to type 'number'.
+2
+```
+
+`out/cp_types.js` exists, and `node out/cp_types.js` prints `6`, because `"3" * 2` is 6 in JavaScript. The exit code tells you which happened:
+
+- **0**: no errors.
+- **1**: errors, and no output written (with `--noEmit` or `--noEmitOnError`, or after an error in the options).
+- **2**: errors, but output was written anyway.
+
+Use `--noEmitOnError` when broken output must never reach a `dist/` folder. Even a syntax error does not stop the emitter: the parser recovers, and `cp_syntax.ts` compiles to a file with the missing `)` filled in, with exit code 2.
+
+Syntax errors do change what you see, though. While the program has any, `tsc` reports only those, and does not report binding or type errors. Fixing one `)` can reveal a page of type errors that were there all along.
+
+## Common pitfalls
+
+- **Assuming `include` is the whole program.** Anything imported, and every library in `types` and `lib`, is checked too. Ask `--explainFiles` before you add `exclude` patterns, which do not remove files that are imported.
+- **Reading exit code 2 as "nothing was built".** The files were written, and a later step can pick them up from the output folder.
+- **Counting errors after a syntax error.** One `TS1xxx` hides every binding and type error in the build. The real count appears after the fix.
+- **Treating `--noCheck` as a faster check.** It checks nothing but syntax. Pair it with a separate `tsc --noEmit` step.
+
+## Exercises
+
+<Exercise title="Why is this file here?">
+
+Add `src/legacy.ts`, which nothing imports, to the project above. Predict what `--explainFiles` says about it. Then replace `"include": ["src"]` with `"files": ["src/main.ts"]` and predict again for both `legacy.ts` and `greet.ts`. Expected result: first `legacy.ts` is "Matched by include pattern"; after the change it is gone, and `greet.ts` is still in the program, now only "Imported via".
+
+<Solution>
+
+With `include`, every `.ts` file under `src` is a root file. The entry for the new file:
+
+```text
+src/legacy.ts
+   Matched by include pattern 'src' in 'tsconfig.json'
+```
+
+With `"files": ["src/main.ts"]` the only root is `main.ts`, and imports bring in the rest:
+
+```text
+src/greet.ts
+   Imported via "./greet.ts" from file 'src/main.ts'
+   File is ECMAScript module because 'package.json' has field "type" with value "module"
+src/main.ts
+   Part of 'files' list in tsconfig.json
+   File is ECMAScript module because 'package.json' has field "type" with value "module"
+```
+
+`legacy.ts` no longer appears, so it is no longer checked at all.
+
+</Solution>
+
+</Exercise>
+
+<Exercise title="Sort the errors by phase">
+
+This file has three mistakes: a missing `)`, a duplicate `let` and a wrong type.
+
+```ts title="ex_cp_mixed.ts"
+const title: string = 42;
+let count = 1;
+let count = 2;
+console.log(title, count;
+```
+
+Predict what `npx tsc --noEmit --ignoreConfig --pretty false ex_cp_mixed.ts` reports, then fix only the syntax error and predict again. Expected result: the first run reports one error, TS1005; the second reports TS2322 once and TS2451 twice.
+
+<Solution>
+
+```bash frame="terminal"
+npx tsc --noEmit --ignoreConfig --pretty false ex_cp_mixed.ts
+```
+
+The first run reports only the parser's error:
+
+```text
+ex_cp_mixed.ts(4,25): error TS1005: ')' expected.
+```
+
+With `count)` on the last line, the binder and checker run:
+
+```text
+ex_cp_mixed.ts(1,7): error TS2322: Type 'number' is not assignable to type 'string'.
+ex_cp_mixed.ts(2,5): error TS2451: Cannot redeclare block-scoped variable 'count'.
+ex_cp_mixed.ts(3,5): error TS2451: Cannot redeclare block-scoped variable 'count'.
+```
+
+</Solution>
+
+</Exercise>
+
+<Exercise title="Emit or not">
+
+Compile this file three times with `npx tsc --ignoreConfig --pretty false --outDir out ex_cp_emit.ts`: as is, with `--noEmitOnError`, and with `--noCheck`. Delete `out` between runs. For each, predict the exit code and whether `out/ex_cp_emit.js` exists. Expected result: `2` and yes; `1` and no; `0` and yes, and `node out/ex_cp_emit.js` prints `price: 12`.
+
+<Solution>
+
+```ts title="ex_cp_emit.ts"
+const price: number = "12";
+console.log(`price: ${price}`);
+```
+
+The first two runs print the same TS2322 error; only the exit code and the `out` folder differ. The third prints nothing, because `--noCheck` never asks the checker. The two files that are written are identical: the emitter removes the annotation, and the string survives.
+
+</Solution>
+
+</Exercise>
+
+## Summary
+
+- Scanner and parser build a syntax tree per file; the binder creates symbols and scopes; the checker computes and compares types; the emitter writes output.
+- The program is the root files plus everything imported or referenced, including `lib` files and type libraries. `--listFilesOnly` and `--explainFiles` show it.
+- A syntax error stops the build before binding and checking. `--noCheck` (5.6) skips binding and type errors.
+- Exit code 2 means errors and written output; 1 means errors and nothing written.
+
+Next: what changed when this pipeline was ported to Go.

@@ -1,0 +1,363 @@
+---
+language: typescript
+level: expert
+module: The type system in depth
+order: 10
+title: Designing APIs with types
+description: Design library APIs whose types turn misuse into compile errors, with state carried in type parameters, a deliberate choice between overloads, unions and generics, error messages users can read, and changes to published types that do not break callers.
+minVersion: "5.0"
+objectives:
+  - Track an object's state in a type parameter so invalid calls do not compile
+  - Choose between overloads, union parameters and generics for a function
+  - Write constraints whose error messages tell the caller what to do
+  - Tell which changes to published types break callers
+estimatedMinutes: 45
+fundamentals: []
+---
+
+The previous lessons were about how the checker thinks. This one turns that into design: an API whose types make the wrong call fail to compile, with an error that says why, and that you can change later without breaking the people who use it.
+
+## State in a type parameter
+
+A request needs a URL before it can be sent. You could check at run time and throw. You can also record in the type whether the URL has been set, so that sending too early is a compile error. This is often called the **typestate** pattern:
+
+```ts title="ad_builder.ts"
+type Draft = { method: string; url?: string; body?: string };
+
+class RequestBuilder<Ready extends boolean> {
+  declare private readonly ready: Ready;
+  readonly draft: Draft;
+
+  constructor(draft: Draft) {
+    this.draft = draft;
+  }
+
+  to(url: string): RequestBuilder<true> {
+    return new RequestBuilder({ ...this.draft, url });
+  }
+
+  post(body: string): RequestBuilder<Ready> {
+    return new RequestBuilder({ ...this.draft, method: "POST", body });
+  }
+}
+```
+
+`to` returns a builder whose `Ready` is `true`; `post` keeps whatever state it had. The `declare private readonly ready` line matters. Types are compared [structurally](../assignability-rules/), and a type parameter that no member uses does not take part, so without it `RequestBuilder<false>` and `RequestBuilder<true>` would be interchangeable. A `declare` field exists only in the type: it emits no JavaScript, so Node can still strip the file.
+
+The function that needs a URL asks for a ready builder:
+
+```ts title="ad_builder.ts (continued)"
+function send(request: RequestBuilder<true>): string {
+  return `${request.draft.method} ${request.draft.url}`;
+}
+
+const start = new RequestBuilder<false>({ method: "GET" });
+console.log(send(start.post("{}").to("/orders")));
+console.log(send(start.to("/health")));
+```
+
+The order of `post` and `to` is free, as long as `to` happens:
+
+```text
+POST /orders
+GET /health
+```
+
+`ad_unready.ts` has the same builder, and calls `send(start.post("{}"))` without a URL:
+
+```bash frame="terminal"
+npx tsc --noEmit --ignoreConfig --pretty false ad_unready.ts
+```
+
+```text
+ad_unready.ts(25,18): error TS2345: Argument of type 'RequestBuilder<false>' is not assignable to parameter of type 'RequestBuilder<true>'.
+  Type 'false' is not assignable to type 'true'.
+```
+
+The same idea scales to several flags, or to a union of state names such as `"idle" | "open" | "closed"`. Keep the number of states small: each one is a type parameter callers see in hovers and errors.
+
+## Overloads, unions or generics
+
+A function that accepts several kinds of input can be typed three ways. The [handbook's advice](https://www.typescriptlang.org/docs/handbook/declaration-files/do-s-and-don-ts.html#use-union-types) is to prefer a union parameter to overloads that differ only in one argument's type. In practice:
+
+- **Union parameter** when the return type does not depend on which input you got: `function size(input: string | string[]): number`.
+- **Overloads** when a few distinct inputs give distinct outputs ([overloads](../../beginner/overloads/)).
+- **A type parameter** when the output contains the input's type, as in `first<T>(items: T[]): T`.
+
+Overloads have a trap. Each call must match one signature, and the implementation's signature is not one of them:
+
+```ts title="ad_parse.ts"
+function parse(input: string): number;
+function parse(input: string[]): number[];
+function parse(input: string | string[]): number | number[] {
+  return Array.isArray(input) ? input.map(Number) : Number(input);
+}
+
+const one = parse("4");
+const many = parse(["1", "2"]);
+const either: string | string[] = Math.random() < 2 ? "3" : [];
+console.log(one + 1, many.length, parse(either));
+```
+
+The first two calls are typed precisely. A caller who has a value of the union type cannot call `parse` at all:
+
+```bash frame="terminal"
+npx tsc --noEmit --ignoreConfig --pretty false ad_parse.ts
+```
+
+```text
+ad_parse.ts(10,41): error TS2769: No overload matches this call.
+  The last overload gave the following error.
+    Argument of type 'string | string[]' is not assignable to parameter of type 'string[]'.
+      Type 'string' is not assignable to type 'string[]'.
+```
+
+Overloads are resolved one at a time, and a union argument matches neither half. The fix is the second exercise.
+
+## Errors people can read
+
+A constraint is checked where the user calls your function, so its error message is part of your API. These three functions all reject a path that does not start with `/`:
+
+```ts title="ad_errors.ts"
+type Checked<P extends string> = P extends `/${string}` ? P : never;
+type Explained<P extends string> = P extends `/${string}`
+  ? P
+  : `Route paths start with "/": ${P}`;
+
+function routeA<P extends string>(path: Checked<P>): P {
+  return path;
+}
+
+function routeB<P extends string>(path: Explained<P>): P {
+  return path as P;
+}
+
+function routeC(path: `/${string}`): string {
+  return path;
+}
+
+routeA("users");
+routeB("users");
+routeC("users");
+```
+
+Compare the messages:
+
+```bash frame="terminal"
+npx tsc --noEmit --ignoreConfig --pretty false ad_errors.ts
+```
+
+```text
+ad_errors.ts(18,8): error TS2345: Argument of type '"users"' is not assignable to parameter of type 'never'.
+ad_errors.ts(19,8): error TS2345: Argument of type '"users"' is not assignable to parameter of type '"Route paths start with \"/\": users"'.
+ad_errors.ts(20,8): error TS2345: Argument of type '"users"' is not assignable to parameter of type '`/${string}`'.
+```
+
+`never` tells the caller nothing. A string literal in the failing branch turns the message into an instruction; this is the trick to use when only a conditional type can express the rule. Best of all is `routeC`: when a plain type can say it, the error names that type directly, and there is no generic at all.
+
+A few more habits help:
+
+- Give exported types names. An error that says `RouteOptions` beats one that prints the whole object.
+- Use as few type parameters as you can. Each one shows up in hovers, and callers who must write them have to write all of them (see [partial inference](../inference-in-depth/)).
+- Test the errors. [`@ts-expect-error`](../../advanced/testing-types/) makes "this must not compile" a test that fails when it starts compiling.
+
+## Changing published types
+
+Once a package is published, its `.d.ts` files are a contract. Many type changes break callers even when the JavaScript does not change. A union you return is one:
+
+```ts title="ad_status.ts"
+type Status = "open" | "closed" | "archived";
+
+function label(status: Status): string {
+  switch (status) {
+    case "open":
+      return "Open";
+    case "closed":
+      return "Closed";
+    default: {
+      const unhandled: never = status;
+      return unhandled;
+    }
+  }
+}
+
+console.log(label("open"));
+```
+
+Version 1 of the library had only `"open" | "closed"`, and this caller's exhaustive check compiled. Version 2 added `"archived"`:
+
+```bash frame="terminal"
+npx tsc --noEmit --ignoreConfig --pretty false ad_status.ts
+```
+
+```text
+ad_status.ts(10,13): error TS2322: Type '"archived"' is not assignable to type 'never'.
+```
+
+The rule of thumb follows the direction values flow. What callers **pass in** may get wider; what you **hand out** may get narrower:
+
+| Change | Callers' code |
+| --- | --- |
+| Accept more: a wider parameter type, a new optional parameter | Keeps compiling |
+| Accept less: a new required property or parameter | Breaks |
+| Return less: a narrower return type, fewer union members | Keeps compiling |
+| Return more: a new union member, a wider return type | Can break, as above |
+| A new property on an object type you return | Breaks code that creates such objects, such as test doubles |
+| Syntax only newer compilers understand, in the `.d.ts` | Breaks users on older TypeScript |
+
+Treat the breaking rows as a major version, and see [publishing typed packages](../../advanced/publishing-typed-packages/) for testing a package before release.
+
+## Common pitfalls
+
+- **A type parameter no member uses.** It does not take part in comparisons, so the state it should track is ignored. Give it a `declare`d field.
+- **Overloads without a union fallback.** Callers who hold the union type are locked out.
+- **`never` as the failure branch.** The error says nothing useful; put a message there, or use a plain type.
+- **Treating `.d.ts` changes as internal.** A new union member in a return type is a breaking change for exhaustive callers.
+
+## Exercises
+
+<Exercise title="A typed query builder">
+
+Write `from<Row>()` and a `Query<Row, Picked>` class with `select(...keys)`, `where(key, value)` and `run(rows)`, so that `run` returns only the selected columns, `where` requires a value of that column's type, and unknown columns are compile errors. Expected result: `from<User>().select("name").where("age", 36).run(users)` on Ada (36) and Grace (45) prints `[ { name: 'Ada' } ]`, and `where("age", "36")`, `select("email")` and reading `.age` from that result do not compile.
+
+<Solution>
+
+```ts title="ex_ad_query.ts"
+type User = { id: number; name: string; age: number };
+
+class Query<Row, Picked extends keyof Row> {
+  readonly #keys: readonly Picked[];
+  readonly #filters: ((row: Row) => boolean)[];
+
+  constructor(keys: readonly Picked[], filters: ((row: Row) => boolean)[]) {
+    this.#keys = keys;
+    this.#filters = filters;
+  }
+
+  select<K extends keyof Row>(...keys: K[]): Query<Row, K> {
+    return new Query<Row, K>(keys, this.#filters);
+  }
+
+  where<K extends keyof Row>(key: K, value: Row[K]): Query<Row, Picked> {
+    const test = (row: Row) => row[key] === value;
+    return new Query(this.#keys, [...this.#filters, test]);
+  }
+
+  run(rows: readonly Row[]): Pick<Row, Picked>[] {
+    return rows
+      .filter((row) => this.#filters.every((test) => test(row)))
+      .map((row) => {
+        const picked = {} as Pick<Row, Picked>;
+        for (const key of this.#keys) picked[key] = row[key];
+        return picked;
+      });
+  }
+}
+
+function from<Row>(): Query<Row, never> {
+  return new Query<Row, never>([], []);
+}
+
+const users: User[] = [
+  { id: 1, name: "Ada", age: 36 },
+  { id: 2, name: "Grace", age: 45 },
+];
+
+const names = from<User>().select("name").where("age", 36).run(users);
+console.log(names, names[0]?.name.toUpperCase());
+
+export function rejected(): void {
+  // @ts-expect-error "36" is not a number
+  from<User>().where("age", "36");
+  // @ts-expect-error email is not a column
+  from<User>().select("email");
+  // @ts-expect-error only name was selected
+  from<User>().select("name").run(users)[0]?.age;
+}
+```
+
+```text
+[ { name: 'Ada' } ] ADA
+```
+
+A new query selects nothing (`Picked` is `never`), so `run` before `select` returns empty objects and its type says so. `Picked` is used by the `#keys` field, so it takes part in comparisons.
+
+</Solution>
+
+</Exercise>
+
+<Exercise title="Let union callers in">
+
+Change `ad_parse.ts` so that `parse(either)` compiles and has the type `number | number[]`, while `parse("4")` stays `number` and `parse(["1", "2"])` stays `number[]`. Expected output: `5 2 3`.
+
+<Solution>
+
+Add a third overload that accepts the union. It goes last, so the precise signatures are tried first:
+
+```ts title="ex_ad_parse.ts"
+function parse(input: string): number;
+function parse(input: string[]): number[];
+function parse(input: string | string[]): number | number[];
+function parse(input: string | string[]): number | number[] {
+  return Array.isArray(input) ? input.map(Number) : Number(input);
+}
+
+const one = parse("4");
+const many = parse(["1", "2"]);
+const either: string | string[] = Math.random() < 2 ? "3" : [];
+console.log(one + 1, many.length, parse(either));
+```
+
+```text
+5 2 3
+```
+
+The fourth line is still the implementation, which callers never see.
+
+</Solution>
+
+</Exercise>
+
+<Exercise title="Whole cents only">
+
+Write `price(cents)`, which formats a number of cents as dollars and accepts only whole numbers written as literals. A call such as `price(9.99)` must fail with an error that contains the words "whole cents". Expected output for `price(999)` and `price(1250)`: `$9.99 $12.50`.
+
+<Solution>
+
+Turn the number into a string type and look for a decimal point, and put the message in the failing branch:
+
+```ts title="ex_ad_cents.ts"
+type WholeCents<N extends number> = `${N}` extends `${number}.${string}`
+  ? `Prices are whole cents: write ${N} as an integer`
+  : N;
+
+function price<N extends number>(cents: WholeCents<N>): string {
+  return `$${(Number(cents) / 100).toFixed(2)}`;
+}
+
+console.log(price(999), price(1250));
+
+export function rejected(): void {
+  // @ts-expect-error a fraction of a cent
+  price(9.99);
+}
+```
+
+```text
+$9.99 $12.50
+```
+
+Without the directive, `tsc` reports `Argument of type '9.99' is not assignable to parameter of type '"Prices are whole cents: write 9.99 as an integer"'`. A value typed only as `number` passes, because `` `${number}` `` does not match the pattern; the type catches literals, not computed values.
+
+</Solution>
+
+</Exercise>
+
+## Summary
+
+- A type parameter can record an object's state, so calls that are invalid in that state do not compile. Make sure a member uses it.
+- Prefer a union parameter; use overloads for distinct input-to-output pairs, and add a union overload last; use generics when the output carries the input's type.
+- Error messages are part of the API: prefer plain types, name them, and put a message in the failing branch of a conditional.
+- In published types, inputs may get wider and outputs narrower. Anything else is a breaking change.
+
+This completes the module, and with it the type system in depth. The next module, TypeScript at scale, applies all of it to monorepos, compiler upgrades and strictness in large codebases.

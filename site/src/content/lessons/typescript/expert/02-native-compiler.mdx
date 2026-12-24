@@ -1,0 +1,264 @@
+---
+language: typescript
+level: expert
+module: Inside the compiler
+order: 2
+title: "TypeScript 7: the native compiler"
+description: What changed when tsc was ported from TypeScript to Go, what stayed the same, and how to control and measure its parallel type checking with --checkers, --builders and --singleThreaded.
+minVersion: "7.0"
+objectives:
+  - Explain what the Go port changed and what it kept from TypeScript 6.0
+  - Control parallel checking with `--checkers` and `--singleThreaded`, and measure the effect
+  - Explain why TypeScript 7 orders union members differently from 6.0
+  - Know what the port does not offer yet
+estimatedMinutes: 35
+fundamentals: []
+---
+
+Up to version 6.0, the TypeScript compiler was written in TypeScript and ran on Node.js. TypeScript 7.0 is the same compiler ported to Go. Inside the team the two are called **Strada** (the JavaScript one, up to 6.0) and **Corsa** (the Go one, 7.0 and later). The [pipeline](../compiler-pipeline/) is unchanged, phase for phase; what changed is the machine it runs on and how much of it runs at once.
+
+## Same language, new engine
+
+The port's goal was the same results, faster. Its status table ([typescript-go README](https://github.com/microsoft/typescript-go/blob/main/README.md)) describes type checking as "Same errors, locations, and messages as TS 6.0", with one caveat: "Types printback in errors may display differently". Parsing gives "Exact same syntax errors as TS 6.0", and program creation the "Same files and module resolution". The intentional differences, mostly in JavaScript and JSDoc support, are listed in [CHANGES.md](https://github.com/microsoft/typescript-go/blob/main/CHANGES.md).
+
+You install it the same way, `npm install -D typescript`, and run the same `tsc`. What arrives is different:
+
+```bash frame="terminal"
+ls node_modules/@typescript/
+```
+
+```text
+typescript-linux-x64
+```
+
+npm picks one of 20 optional packages for your operating system and processor. Its `lib/tsc` is a 23 MB native executable. `node_modules/.bin/tsc` is still a small Node.js script, but all it does is find that executable and hand over to it. That is why Node is still needed to install and launch TypeScript 7, and why `npm ci --omit=optional` breaks it.
+
+## Measuring it
+
+A generated project makes the difference visible. This script writes a number of small modules, 2,000 by default:
+
+```ts title="generate.ts"
+import { mkdirSync, writeFileSync } from "node:fs";
+
+const count = Number(process.argv[2] ?? "2000");
+mkdirSync("big/src", { recursive: true });
+
+function source(i: number): string {
+  return `
+export type Item${i} = { id: number; name: string; tags: string[] };
+
+export function make${i}(id: number): Item${i} {
+  return { id, name: "item-${i}", tags: [] };
+}
+
+export const even${i} = Array.from({ length: 10 }, (_, k) => make${i}(k))
+  .filter((item) => item.id % 2 === 0)
+  .map((item) => ({ ...item, tags: [item.name] }));
+`;
+}
+```
+
+The rest writes the files:
+
+```ts title="generate.ts (continued)"
+for (let i = 0; i < count; i++) {
+  writeFileSync(`big/src/m${i}.ts`, source(i));
+}
+console.log(`wrote ${count} files to big/src`);
+```
+
+Run it, then give `big/` a `tsconfig.json` with `"noEmit": true`, `"strict": true`, `"target": "esnext"`, `"module": "nodenext"` and `"types": []`.
+
+```bash frame="terminal"
+node generate.ts
+```
+
+```text
+wrote 2000 files to big/src
+```
+
+`--extendedDiagnostics` prints counters and the time spent in each phase. In `big/`, compare 7.0 with 6.0, which `npx -p` downloads for one run:
+
+```bash frame="terminal"
+npx tsc --extendedDiagnostics | grep time
+npx -p typescript@6.0.3 tsc --extendedDiagnostics | grep time
+```
+
+On a 4-core Linux machine, trimmed to the check and total lines:
+
+```text
+Check time:      0.436s
+Total time:      0.702s
+Check time:                  1.68s
+Total time:                  2.14s
+```
+
+Your numbers will differ, and they vary by about 10% from run to run, so measure three times. The ratio is what matters: about three times faster here.
+
+## Parallel checking: --checkers
+
+TypeScript 7 parses files in parallel, and it divides the checking between several **checkers**. Each checker takes a share of the files and keeps its own types, so they do not have to wait for each other. There are 4 by default (never more than there are files), whatever the number of cores. `--checkers` changes that:
+
+```bash frame="terminal"
+npx tsc --extendedDiagnostics --checkers 1 | grep -E "Types|Check time"
+npx tsc --extendedDiagnostics --checkers 4 | grep -E "Types|Check time"
+```
+
+```text
+Types:           101326
+Check time:      0.629s
+Types:           105864
+Check time:      0.436s
+```
+
+The type count rises with more checkers. Some types, such as `Array<string>`, are needed by every checker, and each one builds its own copy, which costs memory. The errors are the same whichever way the files are split.
+
+Two more flags complete the set:
+
+- `--singleThreaded` does everything on one thread: one checker, and no parallel parsing. On this project it is about 0.78 seconds in total, still nearly three times faster than 6.0. Most of the gain is native code, not parallelism. Use it to compare runs when a machine is busy, or to rule out a parallelism bug.
+- `--builders` sets how many [referenced projects](../../advanced/project-references/) `tsc -b` builds at the same time. `--checkers` then applies inside each project, so the two multiply.
+
+More checkers help when there is work to share and cores to share it on. Limited to 2 cores, the 8,000-file project from the first exercise took the same time with 2 checkers as with 4, and a little less memory.
+
+## Deterministic type order
+
+TypeScript 6.0 numbers each type as it creates it, and prints the members of a union in that order. The order therefore depended on which code the checker happened to look at first. With several checkers working at once, "first" is no longer well defined, so TypeScript 7 sorts types by their content instead ([6.0 release notes](https://www.typescriptlang.org/docs/handbook/release-notes/typescript-6-0.html#the---stabletypeordering-flag)):
+
+```ts title="nc_order.ts"
+const early = Math.random() < 0.5;
+const word = early ? "zebra" : "apple";
+
+const nothing: null = word;
+console.log(nothing);
+```
+
+TypeScript 7 prints the union sorted:
+
+```bash frame="terminal"
+npx tsc --noEmit --ignoreConfig --pretty false nc_order.ts
+```
+
+```text
+nc_order.ts(4,7): error TS2322: Type '"apple" | "zebra"' is not assignable to type 'null'.
+  Type '"apple"' is not assignable to type 'null'.
+```
+
+TypeScript 6.0.3 prints the order in which it met the two literals:
+
+```text
+nc_order.ts(4,7): error TS2322: Type '"zebra" | "apple"' is not assignable to type 'null'.
+  Type '"zebra"' is not assignable to type 'null'.
+```
+
+6.0 has a `--stableTypeOrdering` flag that switches to the 7.0 order, at a cost of up to 25% in check time. It exists for one job: comparing the output of 6.0 and 7.0 during an upgrade without a flood of reordered unions. In rare cases the order changes an inference result, and an error appears or disappears. The fix is an explicit type argument or annotation at that spot.
+
+## Smaller differences
+
+- **Positions.** The Go compiler stores positions as UTF-8 byte offsets, where 6.0 counted UTF-16 code units ([CHANGES.md, Scanner](https://github.com/microsoft/typescript-go/blob/main/CHANGES.md#scanner)). Error messages still report the same line and column as 6.0, and the language server tells editors it uses UTF-16, so you see this only in tools that read node positions directly.
+- **Template literal inference.** Inferring through `` `${infer H}${string}` `` takes a whole code point, so an emoji is no longer split into two halves.
+- **No stable JavaScript API.** The package's main export gives only the version number. The [compiler API lesson](../compiler-api/) covers what that means for tools.
+- **Removed options.** Everything deprecated in 6.0, such as `baseUrl`, `target: es5` and `moduleResolution: node10`, is an error, and `"ignoreDeprecations": "6.0"` no longer helps.
+
+## Common pitfalls
+
+- **Comparing one run of each.** Timings move by 10% or more between runs, and more on a laptop that changes clock speed. Measure several times, or compare `--singleThreaded` runs.
+- **Setting `--checkers` high on a small CI machine.** More checkers than cores adds memory and duplicate types without adding speed.
+- **Diffing 6.0 and 7.0 `.d.ts` output directly.** Reordered unions hide the real differences. Build with 6.0 and `--stableTypeOrdering` first.
+- **Skipping optional dependencies.** After `npm ci --omit=optional` there is no executable, and `tsc` fails with "Unable to resolve @typescript/typescript-linux-x64" (or your platform's package).
+
+## Exercises
+
+<Exercise title="Where parallelism pays">
+
+Generate 8,000 files instead of 2,000 (`node generate.ts 8000`) and measure the check time with the default four checkers and with `--checkers 1`, then the total time of 6.0.3. Expected result: the gap between one and four checkers is wider than with 2,000 files, and 6.0 takes several times as long as 7.0.
+
+<Solution>
+
+```bash frame="terminal"
+rm -rf big/src && node generate.ts 8000 && cd big
+npx tsc --extendedDiagnostics | grep -E "Check time|Total time"
+npx tsc --extendedDiagnostics --checkers 1 | grep -E "Check time|Total"
+npx -p typescript@6.0.3 tsc --extendedDiagnostics | grep "Total time"
+```
+
+On the same 4-core machine:
+
+```text
+Check time:      1.052s
+Total time:      1.670s
+Check time:      1.860s
+Total time:      2.508s
+Total time:                  6.05s
+```
+
+With four times the files there is more work to divide, so four checkers save about 0.8 seconds instead of 0.2. 6.0 needs about 3.6 times as long.
+
+</Solution>
+
+</Exercise>
+
+<Exercise title="Count the types">
+
+Without running it, predict whether the `Types:` line of `--extendedDiagnostics` for the 2,000-file project rises, falls or stays the same between `--checkers 2` and `--checkers 8`, and whether `--singleThreaded` matches any `--checkers` value. Expected result: it rises (103,074 to 107,599), and `--singleThreaded` matches `--checkers 1` (101,326).
+
+<Solution>
+
+```bash frame="terminal"
+npx tsc --extendedDiagnostics --checkers 2 | grep Types
+npx tsc --extendedDiagnostics --checkers 8 | grep Types
+npx tsc --extendedDiagnostics --singleThreaded | grep Types
+```
+
+```text
+Types:           103074
+Types:           107599
+Types:           101326
+```
+
+Each checker creates the types it needs for its share of the files, so types used everywhere are created once per checker. One thread means one checker.
+
+</Solution>
+
+</Exercise>
+
+<Exercise title="Order in a declaration file">
+
+Emit the declaration file for this module with `npx tsc --ignoreConfig --declaration --emitDeclarationOnly --outDir d ex_nc_pick.ts`, first with 7.0, then with `npx -p typescript@6.0.3 tsc` and the same options, then with 6.0.3 and `--stableTypeOrdering`. Predict the return type in each `d/ex_nc_pick.d.ts`. Expected result: `"apple" | "zebra"`, then `"zebra" | "apple"`, then `"apple" | "zebra"`. Running the file prints `zebra apple`.
+
+<Solution>
+
+```ts title="ex_nc_pick.ts"
+export function pick(early: boolean) {
+  return early ? "zebra" : "apple";
+}
+
+console.log(pick(true), pick(false));
+```
+
+```text
+zebra apple
+```
+
+The three declaration files, in order:
+
+```text
+export declare function pick(early: boolean): "apple" | "zebra";
+export declare function pick(early: boolean): "zebra" | "apple";
+export declare function pick(early: boolean): "apple" | "zebra";
+```
+
+The flag makes 6.0 sort like 7.0, so a diff of the two builds shows only real changes.
+
+</Solution>
+
+</Exercise>
+
+## Summary
+
+- TypeScript 7 (Corsa) is the 6.0 compiler (Strada) ported to Go, with the same errors and module resolution, installed as a native executable for your platform.
+- Files are parsed in parallel and divided between 4 checkers by default; `--checkers N` changes that, `--singleThreaded` turns parallelism off, and `--builders N` builds referenced projects in parallel.
+- More checkers use more memory, because each builds its own copy of shared types.
+- 7.0 sorts types by content, so union order is stable; 6.0's `--stableTypeOrdering` matches it for comparisons.
+- There is no stable JavaScript API yet, and 6.0's deprecated options are gone.
+
+Next: finding out why a project is slow to check.
