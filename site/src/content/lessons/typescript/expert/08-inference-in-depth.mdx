@@ -1,0 +1,328 @@
+---
+language: typescript
+level: expert
+module: The type system in depth
+order: 8
+title: How inference works
+description: Follow how TypeScript collects candidates for a type parameter, widens them, falls back to the expected return type and defers callbacks, then fix the inference failures that come out of those rules without writing type arguments.
+minVersion: "5.0"
+objectives:
+  - Explain how candidates for a type parameter are collected, chosen and widened
+  - Predict when the expected return type is used for inference
+  - Recognise failures caused by context-sensitive arguments and by partial inference
+  - Fix inference by reshaping signatures instead of writing explicit type arguments
+estimatedMinutes: 45
+fundamentals: []
+---
+
+When you call a generic function without type arguments, TypeScript has to choose them. Most of the time it gets them right and you never think about it. When it does not, the error usually points at an argument that is perfectly fine, because the real cause is a choice the compiler made earlier. This lesson describes the steps, so you can see that choice.
+
+It builds on [generic functions](../../intermediate/generic-functions/), [const type parameters](../../intermediate/const-type-parameters/) and [`NoInfer`](../../intermediate/noinfer/), which covers how context-sensitive callbacks are ordered.
+
+## Candidates
+
+Each argument whose parameter type mentions `T` is an **inference site**. The compiler compares the argument's type with the parameter's type and, wherever `T` appears, records a **candidate**. When all arguments are done, it picks one type from the candidates.
+
+For `choose("px", "em")` the candidates are the literal types `"px"` and `"em"`. What comes out depends on the constraint:
+
+```ts title="in_widen.ts"
+function choose<T>(a: T, b: T): T {
+  return Math.random() < 2 ? a : b;
+}
+
+function chooseKey<T extends string>(a: T, b: T): T {
+  return Math.random() < 2 ? a : b;
+}
+
+let unit = choose("px", "em");
+unit = "rem";
+
+let key = chooseKey("px", "em");
+key = "em";
+
+console.log(unit, key);
+```
+
+Both versions compile and run:
+
+```bash frame="terminal"
+node in_widen.ts
+```
+
+```text
+rem em
+```
+
+With no constraint, the literal candidates are **widened** to `string`, so `unit` can become `"rem"`. A constraint that is a primitive type, such as `extends string`, tells the compiler that literals are wanted, and `T` becomes `"em" | "px"`. Then `key = "rem"` fails:
+
+```text
+in_widen_bad.ts(6,1): error TS2322: Type '"rem"' is not assignable to type '"em" | "px"'.
+```
+
+A [`const` type parameter](../../intermediate/const-type-parameters/) asks for literal types too, and also for read-only tuples instead of arrays.
+
+## When candidates disagree
+
+If one candidate is a supertype of all others, it wins. If none is, the compiler does not invent a union. It picks one candidate, usually the first, and then checks every argument against it:
+
+```ts title="in_conflict.ts"
+function choose<T>(a: T, b: T): T {
+  return Math.random() < 2 ? a : b;
+}
+
+const value = choose("ten", 10);
+console.log(value);
+```
+
+The error lands on the second argument, which is not wrong on its own:
+
+```bash frame="terminal"
+npx tsc --noEmit --ignoreConfig --pretty false in_conflict.ts
+```
+
+```text
+in_conflict.ts(5,29): error TS2345: Argument of type '10' is not assignable to parameter of type '"ten"'.
+```
+
+`T` became the literal type `"ten"`, from the first argument. If the function really means "one type for both", the error is right. If two different types are fine, give each its own type parameter (the first exercise).
+
+## The expected return type
+
+When the arguments say nothing about `T`, the compiler looks at where the result goes. That is a weaker source of candidates, used only if there are no others:
+
+```ts title="in_return.ts"
+function empty<T>(): T[] {
+  return [];
+}
+
+const names: string[] = empty();
+const things = empty();
+
+names.push("Ada");
+things.push(42, "x");
+console.log(names, things);
+```
+
+`names` gets `string[]` from its annotation. `things` has no annotation, so `T` falls back to its constraint, `unknown`, and the array accepts anything:
+
+```bash frame="terminal"
+node in_return.ts
+```
+
+```text
+[ 'Ada' ] [ 42, 'x' ]
+```
+
+An argument beats the return type. With `function wrap<T>(value: T): T[]`, `const labels: string[] = wrap(1)` infers `T = number` from the argument and reports TS2322, "Type 'number[]' is not assignable to type 'string[]'", instead of complaining about `1`.
+
+## Context-sensitive arguments
+
+A function expression whose parameters have no annotation is **context-sensitive**: its parameter types come from `T`, so it cannot also provide candidates for `T`. The compiler first infers from the other arguments, then gives the callbacks their types, then infers from what they return. A method written as `use(value) { ... }` counts as context-sensitive too, unless it never uses `this`; that exception arrived in TypeScript 6.0 and is covered in [`NoInfer`](../../intermediate/noinfer/). If every argument is context-sensitive, there is nothing to start from:
+
+```ts title="in_pipe_bad.ts"
+function pipe<A, B, C>(f: (a: A) => B, g: (b: B) => C): (a: A) => C {
+  return (a) => g(f(a));
+}
+
+const shout = pipe((text) => text.trim(), (text) => text.toUpperCase());
+console.log(shout("  hi "));
+```
+
+`A` has no candidate, so it becomes `unknown`:
+
+```bash frame="terminal"
+npx tsc --noEmit --ignoreConfig --pretty false in_pipe_bad.ts
+```
+
+```text
+in_pipe_bad.ts(5,30): error TS18046: 'text' is of type 'unknown'.
+```
+
+One annotation at the start of the chain is enough. `f` is no longer context-sensitive, its return type gives `B`, and `g` is typed from that:
+
+```ts title="in_pipe.ts"
+function pipe<A, B, C>(f: (a: A) => B, g: (b: B) => C): (a: A) => C {
+  return (a) => g(f(a));
+}
+
+const shout = pipe((text: string) => text.trim(), (t) => t.toUpperCase());
+const size = pipe((text: string) => text.length, (n) => n * 2);
+
+console.log(shout("  hi "), size("four"));
+```
+
+```text
+HI 8
+```
+
+## All or nothing
+
+Type arguments are either all inferred or all written. You cannot write the first and let the compiler infer the second:
+
+```ts title="in_partial_bad.ts"
+type User = { name: string; age: number };
+
+function getter<T, K extends keyof T>(key: K): (row: T) => T[K] {
+  return (row) => row[key];
+}
+
+const age = getter<User>("age");
+console.log(age({ name: "Ada", age: 36 }));
+```
+
+`T` cannot be inferred from `"age"`, and `K` could be, but supplying only `T` is not allowed:
+
+```bash frame="terminal"
+npx tsc --noEmit --ignoreConfig --pretty false in_partial_bad.ts
+```
+
+```text
+in_partial_bad.ts(7,20): error TS2558: Expected 2 type arguments, but got 1.
+```
+
+A default, `K extends keyof T = keyof T`, makes the call compile, but `K` is then the default, `"name" | "age"`, not `"age"`. The usual way out is to split the function into two calls, one per type parameter (the third exercise).
+
+## Inferred return types
+
+A function without a return type annotation gets the union of the types of its `return` expressions. That needs the function's own type, so a function that calls itself in a return expression cannot be inferred:
+
+```ts title="in_recursive_bad.ts"
+function depth(value: unknown) {
+  return Array.isArray(value) ? 1 + Math.max(0, ...value.map(depth)) : 0;
+}
+
+console.log(depth([1, [2, [3]]]));
+```
+
+The compiler gives up and says so:
+
+```bash frame="terminal"
+npx tsc --noEmit --ignoreConfig --pretty false in_recursive_bad.ts
+```
+
+```text
+in_recursive_bad.ts(1,10): error TS7023: 'depth' implicitly has return type 'any' because it does not have a return type annotation and is referenced directly or indirectly in one of its return expressions.
+```
+
+Write `: number`. For exported functions, an annotation is worth having anyway: it states the contract and keeps [declaration emit](../../advanced/isolated-declarations/) cheap.
+
+## Steering inference
+
+In order of preference:
+
+1. **Reshape the signature** so the argument that should decide `T` is the one that mentions it: separate type parameters, `keyof` lookups, or a curried call.
+2. **Block a site** with [`NoInfer<T>`](../../intermediate/noinfer/) <Since v="5.4" /> when an argument should be checked against `T` but not decide it.
+3. **Annotate the first callback parameter**, or the variable the result goes into.
+4. **Write type arguments** at the call. It always works, but every caller has to do it.
+
+## Common pitfalls
+
+- **Fixing the argument the error points at.** In a conflict, the reported argument is usually fine; the first candidate decided `T`.
+- **Expecting a union from two different arguments.** TypeScript does not form one. Use two type parameters, or write the union.
+- **Relying on the result's annotation.** It is used only when the arguments give no candidates.
+- **Defaults as partial inference.** A default fills in `K`; it does not infer it.
+
+## Exercises
+
+<Exercise title="Two kinds of item">
+
+`function merge<T>(first: T[], second: T[]): T[]` rejects `merge([1, 2], ["three"])` with TS2322 on `"three"`. Change the signature, not the call, so that it compiles and the result is typed `(number | string)[]`. Expected output: `[ 1, 2, 'three' ] ab` for `console.log(merge([1, 2], ["three"]), merge(["a"], ["b"]).join(""))`.
+
+<Solution>
+
+```ts title="ex_in_merge.ts"
+function merge<A, B>(first: A[], second: B[]): (A | B)[] {
+  return [...first, ...second];
+}
+
+const mixed = merge([1, 2], ["three"]);
+const same = merge(["a"], ["b"]);
+
+console.log(mixed, same.join(""));
+```
+
+```text
+[ 1, 2, 'three' ] ab
+```
+
+Each array is the only inference site for its own type parameter, so nothing conflicts. `same` is `string[]`, because `string | string` is `string`.
+
+</Solution>
+
+</Exercise>
+
+<Exercise title="Typed event handlers">
+
+`function on<T>(name: string, handler: (event: T) => void)` gives every handler an `unknown` event (TS18046 on `event.x`), because nothing in the call says what `T` is. Rewrite it with an `Events` map (`click` carries `x` and `y`, `key` carries `code`) so the event name decides the handler's parameter type. For the demo, `on` calls the handler with a sample event. Expected output: `7` and `enter`.
+
+<Solution>
+
+```ts title="ex_in_events.ts"
+type Events = {
+  click: { x: number; y: number };
+  key: { code: string };
+};
+
+function on<K extends keyof Events>(
+  name: K,
+  handler: (event: Events[K]) => void,
+): void {
+  const samples: Events = { click: { x: 3, y: 4 }, key: { code: "Enter" } };
+  handler(samples[name]);
+}
+
+on("click", (event) => console.log(event.x + event.y));
+on("key", (event) => console.log(event.code.toLowerCase()));
+```
+
+```text
+7
+enter
+```
+
+`name` is not context-sensitive, so `K` is inferred from it first (`"click"`, a literal, because the constraint is a union of string literals). The handler is then typed from `Events[K]`.
+
+</Solution>
+
+</Exercise>
+
+<Exercise title="Name one, infer the other">
+
+Make a version of `getter` from the lesson where the caller names the row type and the key is inferred, so that `age(ada) + 1` compiles because `age` returns `number`. Expected output: `37`.
+
+<Solution>
+
+The first call takes the row type explicitly and returns a generic function; the second call infers `K` from its argument:
+
+```ts title="ex_in_getter.ts"
+type User = { name: string; age: number };
+
+function getterFor<T>() {
+  return <K extends keyof T>(key: K) => (row: T): T[K] => row[key];
+}
+
+const age = getterFor<User>()("age");
+const ada: User = { name: "Ada", age: 36 };
+
+console.log(age(ada) + 1);
+```
+
+```text
+37
+```
+
+The extra `()` is the price of partial inference today.
+
+</Solution>
+
+</Exercise>
+
+## Summary
+
+- Each argument contributes candidates for the type parameters it mentions; literal candidates are widened unless the constraint or `const` asks for literals.
+- Disagreeing candidates are not merged into a union: one wins, and the others are reported.
+- The expected return type is used only when the arguments give no candidates.
+- Context-sensitive callbacks are typed after the other arguments; if all are context-sensitive, annotate the first.
+- Type arguments are all or nothing; split the call to infer some of them.
+
+Next: the limits of the type system, and when to stop computing types.

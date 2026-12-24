@@ -1,0 +1,281 @@
+---
+language: typescript
+level: expert
+module: The type system in depth
+order: 9
+title: Limits of the type system
+description: Know the hard limits the checker enforces on depth, recursion, union and tuple size and instantiation count, why object types can recurse forever and conditional types cannot, and when to stop computing types and check at run time instead.
+minVersion: "5.0"
+objectives:
+  - List the checker's limits and the errors that report them
+  - Explain why recursive object types are fine and recursive conditional types are not
+  - Rewrite a type that hits TS2589 so it stays within the limits
+  - Recognise a type whose size grows too fast, and move the check to run time
+estimatedMinutes: 40
+fundamentals: ["fundamentals/beginner/20-big-o"]
+---
+
+Conditional, mapped and template literal types make TypeScript's type system a small programming language that runs inside the compiler. Programs in it can loop forever or produce enormous results, so the checker has fuses: when one blows, you get an error such as TS2589 instead of a hung editor. [Recursive types](../../advanced/recursive-types/) introduced TS2589 and tail recursion. This lesson lists all the fuses, explains which kinds of types trip them, and ends with the question that matters most: should this be a type at all?
+
+## The limits
+
+These are the numbers in TypeScript 7.0.2, from the [checker source](https://github.com/microsoft/typescript-go/blob/main/internal/checker/checker.go) and checked against the compiler:
+
+| Limit | Value | Error |
+| --- | --- | --- |
+| Nested instantiations (depth) | 100 | TS2589 "Type instantiation is excessively deep and possibly infinite" |
+| Instantiations for one statement or expression | 5,000,000 | TS2589 |
+| Steps of a tail-recursive conditional type | 1,000 | TS2589 |
+| Members of a union built from a cross product | 100,000 | TS2590 "Expression produces a union type that is too complex to represent" |
+| Elements of a tuple built by spreading | 10,000 | TS2799 "Type produces a tuple type that is too large to represent" |
+
+A recursive type that is not in tail position uses more than one level of the depth budget per step, so it fails much earlier than 100 steps; for the types in this lesson, a little under 50. The exact point depends on what the checker has already cached, so do not design to the edge.
+
+## Object types are lazy, conditional types are not
+
+This recursive type is used constantly and never trips a limit:
+
+```ts title="li_lazy.ts"
+type Tree = { value: number; children: Tree[] };
+
+type DeepReadonly<T> = { readonly [K in keyof T]: DeepReadonly<T[K]> };
+
+const tree: DeepReadonly<Tree> = {
+  value: 1,
+  children: [{ value: 2, children: [] }],
+};
+
+console.log(tree.children[0]?.children.length);
+```
+
+It runs and checks without complaint:
+
+```bash frame="terminal"
+node li_lazy.ts
+```
+
+```text
+0
+```
+
+`DeepReadonly<Tree>` is an object type, and the checker works out a property's type only when something reads that property. `tree.children[0]?.children` reads two levels, so only those are computed, however deep the type could go.
+
+A conditional type is different: to know which branch it takes, the checker must evaluate it now. Ask for the depth of `Tree`, and it never reaches the base case:
+
+```ts title="li_eager.ts"
+type Tree = { value: number; children: Tree[] };
+
+type Depth<T, Seen extends 0[] = []> = T extends { children: (infer C)[] }
+  ? Depth<C, [...Seen, 0]>
+  : Seen["length"];
+
+const levels: Depth<Tree> = 3;
+console.log(levels);
+```
+
+`Tree` always has `children`, so `Depth` would loop forever. A fuse stops it:
+
+```bash frame="terminal"
+npx tsc --noEmit --ignoreConfig --pretty false li_eager.ts
+```
+
+```text
+li_eager.ts(7,15): error TS2589: Type instantiation is excessively deep and possibly infinite.
+```
+
+The type of a structure that can be infinitely deep cannot be computed, only described. When a conditional type walks a recursive type, give it a stopping point of its own, such as a depth counter (the third exercise).
+
+## Types that grow too fast
+
+Depth is one problem; size is the other. This type lists every order in which a set of seats can be filled:
+
+```ts title="li_orders.ts"
+type Orders<U, All = U> = [U] extends [never]
+  ? []
+  : U extends unknown
+    ? [U, ...Orders<Exclude<All, U>>]
+    : never;
+
+type Seat = "a" | "b" | "c";
+const order: Orders<Seat> = ["a", "b"];
+console.log(order);
+```
+
+The error shows what the checker built:
+
+```bash frame="terminal"
+npx tsc --noEmit --ignoreConfig --pretty false li_orders.ts
+```
+
+```text
+li_orders.ts(8,7): error TS2322: Type '["a", "b"]' is not assignable to type '["a", "b", "c"] | ["a", "c", "b"] | ["b", "a", "c"] | ["b", "c", "a"] | ["c", "a", "b"] | ["c", "b", "a"]'.
+  Type '["a", "b"]' is not assignable to type '["a", "b", "c"]'.
+    Source has 2 element(s) but target requires 3.
+```
+
+Six orders for three seats. For `n` seats there are `n!` (`n` factorial), and factorials grow faster than any [algorithm you would accept](../../../fundamentals/beginner/big-o/) at run time. With `--extendedDiagnostics`, a file that only declares a variable of type `Orders<Seat>`:
+
+| Seats | Orders | Check time | Memory |
+| --- | --- | --- | --- |
+| 8 | 40,320 | 0.38 s | about 100 MB |
+| 9 | 362,880 | 2.9 s | about 420 MB |
+| 10 | 3,628,800 | 43 s | about 7 GB, then TS2589 and TS2590 |
+
+At ten seats `--extendedDiagnostics` counted 5,034,279 instantiations, just past the 5 million fuse. Each limit protects you here, but only after the damage: 43 seconds is spent in every editor that opens the file, on every edit.
+
+## When to stop
+
+A type earns its cost when it catches mistakes callers actually make, in a form they can read. Signs that a type has gone too far:
+
+- It needs a comment to explain what it computes, and its error messages are pages long.
+- Its size grows with the input faster than linearly: cross products, permutations, arithmetic on large numbers.
+- It recurses over data whose depth you do not control.
+- It shows up in [a trace](../type-check-performance/) as the slowest thing in the project.
+
+The alternative is almost always a plain type plus a check at run time. `Orders<Seat>` becomes `readonly Seat[]` and a function that verifies each seat appears once (the second exercise). The check is simple, its cost is linear, and it also works on data that arrives from outside, where types cannot help anyway.
+
+## Common pitfalls
+
+- **Raising the input until it fails.** A type that works for your test data and fails for a customer's is worse than none. Test types near the size you will meet in practice.
+- **Recursion without a base case on a recursive type.** Conditional types over self-referential types need an explicit depth limit.
+- **Treating TS2589 as a compiler bug.** It is a fuse. Rewrite the type (tail recursion, accumulators, a depth counter) or move the work to run time.
+- **Caching assumptions.** The same type can succeed in one file and fail in another, depending on what was computed before it. Leave a margin.
+
+## Exercises
+
+<Exercise title="Reverse sixty characters">
+
+This `Reverse` is not tail-recursive, so the 60-character call fails with TS2589. Rewrite the type, not the calls, so the file type-checks. Expected result: no errors, `long` is typed as the reversed literal (so `` const tail: `jihgfedcba${string}` = long `` is accepted), and the program prints `desserts 60 jih`.
+
+```ts
+type Reverse<S extends string> = S extends `${infer Head}${infer Rest}`
+  ? `${Reverse<Rest>}${Head}`
+  : "";
+
+function reverse<S extends string>(text: S): Reverse<S> {
+  return [...text].reverse().join("") as Reverse<S>;
+}
+
+const ten = "abcdefghij";
+const word: "desserts" = reverse("stressed");
+const long = reverse(`${ten}${ten}${ten}${ten}${ten}${ten}` as const);
+console.log(word, long.length);
+```
+
+<Solution>
+
+Carry the reversed part in a second type parameter, so the recursive call is the whole result of its branch:
+
+```ts title="ex_li_reverse.ts"
+type Reverse<S extends string, Done extends string = ""> =
+  S extends `${infer Head}${infer Rest}`
+    ? Reverse<Rest, `${Head}${Done}`>
+    : Done;
+
+function reverse<S extends string>(text: S): Reverse<S> {
+  return [...text].reverse().join("") as Reverse<S>;
+}
+
+const ten = "abcdefghij";
+const word: "desserts" = reverse("stressed");
+const long = reverse(`${ten}${ten}${ten}${ten}${ten}${ten}` as const);
+const tail: `jihgfedcba${string}` = long;
+console.log(word, long.length, tail.slice(0, 3));
+```
+
+```text
+desserts 60 jih
+```
+
+Tail recursion allows 1,000 steps, so this version handles strings up to 999 characters. The `as const` makes the template literal expression a literal type instead of `string`.
+
+</Solution>
+
+</Exercise>
+
+<Exercise title="Ten seats at run time">
+
+Replace `Orders<Seat>` for ten seats `"a"` to `"j"` with a type guard `isOrder(values)` that returns `true` only when every seat appears and the length is ten. Expected output: `true false` for `isOrder([..."jihgfedcba"])` and `isOrder([..."aabcdefghi"])`, and the file checks in well under a second.
+
+<Solution>
+
+```ts title="ex_li_seats.ts"
+const seats = ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j"] as const;
+type Seat = (typeof seats)[number];
+
+function isOrder(values: readonly string[]): values is readonly Seat[] {
+  return (
+    values.length === seats.length &&
+    seats.every((seat) => values.includes(seat))
+  );
+}
+
+console.log(isOrder([..."jihgfedcba"]), isOrder([..."aabcdefghi"]));
+```
+
+```text
+true false
+```
+
+If every seat is present and there are exactly ten values, no seat can repeat. After the guard, TypeScript knows the values are seats; that they form an order is guaranteed by the check, not the type.
+
+</Solution>
+
+</Exercise>
+
+<Exercise title="Paths with a depth limit">
+
+`type Link = { id: number; next: Link }` describes a ring of links. A recursive `DeepKeys<Link>` that builds dotted paths such as `"next.id"` fails, because the ring has no end. Write a version that stops after three levels and accepts only paths into objects (no `"id.toFixed"`), and use it as the parameter type of a `read(link, path)` function. Expected output: `1 2 1` for the paths `"id"`, `"next.id"` and `"next.next.id"` on a two-link ring, and `"next.next.next.id"` is a compile error.
+
+<Solution>
+
+```ts title="ex_li_paths.ts"
+type Link = { id: number; next: Link };
+
+type DeepKeys<T, Depth extends 0[] = []> = Depth["length"] extends 3
+  ? never
+  : {
+      [K in keyof T & string]: T[K] extends object
+        ? K | `${K}.${DeepKeys<T[K], [...Depth, 0]>}`
+        : K;
+    }[keyof T & string];
+
+type LinkPath = DeepKeys<Link>;
+
+function read(link: Link, path: LinkPath): unknown {
+  let value: unknown = link;
+  for (const key of path.split(".")) {
+    value = (value as Record<string, unknown>)[key];
+  }
+  return value;
+}
+
+const ring: Link = { id: 1, get next() { return other; } };
+const other: Link = { id: 2, next: ring };
+const paths: LinkPath[] = ["id", "next.id", "next.next.id"];
+console.log(paths.map((path) => read(ring, path)).join(" "));
+
+export function tooDeep(): unknown {
+  // @ts-expect-error paths stop after three levels
+  return read(ring, "next.next.next.id");
+}
+```
+
+```text
+1 2 1
+```
+
+`LinkPath` is `"id" | "next" | "next.id" | "next.next" | "next.next.id" | "next.next.next"`. The getter lets the first link point at a link created after it.
+
+</Solution>
+
+</Exercise>
+
+## Summary
+
+- The checker stops at 100 nested instantiations, 5 million instantiations per statement, 1,000 tail-recursive steps, 100,000-member cross-product unions and 10,000-element tuples.
+- Object and mapped types are computed lazily, property by property; conditional types are computed eagerly and need a base case.
+- Tail recursion with an accumulator and explicit depth counters keep recursive types inside the limits.
+- Types that grow faster than linearly cost time in every editor; replace them with a plain type and a run-time check.
+
+Next: designing APIs whose types make misuse a compile error.
