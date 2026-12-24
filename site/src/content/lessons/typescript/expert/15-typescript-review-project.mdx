@@ -1,0 +1,331 @@
+---
+language: typescript
+level: expert
+module: TypeScript at scale
+order: 15
+title: "Project: a type-safety review"
+description: Review the typed link shortener from the advanced level the way you would review an inherited codebase, auditing any, as and !, stricter compiler flags, every runtime boundary, type tests and CI, then fix what the review finds.
+minVersion: "5.8"
+objectives:
+  - Audit a codebase's escape hatches and decide which ones are justified
+  - Measure stricter compiler flags and adopt the ones that cost little
+  - List every runtime boundary and check how each one is validated
+  - Lock a shared API's types with type tests, and run everything in one check
+estimatedMinutes: 60
+fundamentals: []
+---
+
+The advanced level ended with `lnk`, a [link shortener](../../advanced/project-typed-fullstack/) with a Node server, a browser client and shared types, built as four referenced projects. It compiles under `strict` and its tests pass. This project asks a different question: how much of that safety is real? You will review it the way you would review a codebase you have just inherited, write down what you find, and fix it.
+
+A type-safety review has five parts, and each uses something from this course:
+
+1. **Escape hatches**: every `any`, `as` and `!`, each one justified or removed.
+2. **Compiler flags** beyond `strict`, measured as in the [strictness lesson](../strictness-at-scale/).
+3. **Boundaries**: every place data enters, and the parser that checks it ([previous lesson](../runtime-type-safety/)).
+4. **Type tests** for the types other code relies on ([testing types](../../advanced/testing-types/)).
+5. **CI** that runs all of it on every change ([TypeScript in CI](../../advanced/typescript-in-ci/)).
+
+Start from a copy of `lnk` with its dependencies installed, and commit before each step.
+
+## Escape hatches
+
+Three searches find what the checker was told to trust. In `lnk` there is no `any` and no non-null assertion:
+
+```bash frame="terminal"
+grep -rnw --include=*.ts any shared server client test || echo "no any"
+grep -rnE --include=*.ts "[]a-zA-Z0-9_)]![.[);,]" shared server client test \
+  || echo "no !"
+```
+
+```text
+no any
+no !
+```
+
+Casts are the third search, and they need judgement:
+
+```bash frame="terminal"
+grep -rnE --include=*.ts " as (unknown|[A-Z])" shared server client test
+```
+
+```text
+shared/links.ts:13:  return code as ShortCode;
+shared/links.ts:17:  return /^[0-9a-zA-Z]{1,12}$/.test(text) ? (text as ShortCode) : null;
+server/http.ts:38:  for await (const chunk of request as AsyncIterable<Buffer>) {
+server/http.ts:44:    return JSON.parse(Buffer.concat(chunks).toString("utf8")) as unknown;
+test/app.test.ts:17:    base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+```
+
+A review does not remove every cast; it makes sure each one is the only way to say something true:
+
+- **`links.ts`, both lines**: the [brand](../../advanced/branded-types/) constructors. A cast is the only way to create a `ShortCode`, and line 17 checks first. Line 13 trusts `encodeId` to produce a valid code, which the first exercise tests.
+- **`http.ts:38`**: a stream yields `any`, and the cast renames it `Buffer`. It is true while nobody calls `setEncoding`, but nothing checks it. Second exercise.
+- **`http.ts:44`**: `as unknown` makes `any` safer, not less safe. Keep it.
+- **`app.test.ts`**: `server.address()` returns `string | AddressInfo | null`; for a TCP server that is listening, it is `AddressInfo`. Acceptable in a test.
+
+In a large codebase, the typescript-eslint rules from the [linting lesson](../../intermediate/linting-typescript/) (`no-explicit-any`, `no-non-null-assertion`, `consistent-type-assertions`) replace these searches and keep them from regressing.
+
+## Stricter flags
+
+`lnk` uses `strict` and nothing more. Add each candidate flag to `compilerOptions` in `tsconfig.base.json` in turn, run `npx tsc -b --pretty false`, and note the result. Six flags produce nothing: `exactOptionalPropertyTypes`, `noImplicitOverride`, `noImplicitReturns`, `noFallthroughCasesInSwitch`, `noUnusedLocals` and `noUnusedParameters`. Two find one error each:
+
+```text
+server/http.ts(63,36): error TS2345: Argument of type 'string | undefined' is not assignable to parameter of type 'string'.
+server/main.ts(4,33): error TS4111: Property 'PORT' comes from an index signature, so it must be accessed with ['PORT'].
+```
+
+The first comes from `noUncheckedIndexedAccess`. A capture group is `string | undefined` under that flag, even after the match succeeded:
+
+```ts
+  const match = /^\/api\/links\/(\w+)$/.exec(path);
+  const code = match ? toShortCode(match[1]) : null;
+```
+
+Optional chaining gets the group, and the check that follows is real:
+
+```ts
+  const id = match?.[1];
+  const code = id === undefined ? null : toShortCode(id);
+```
+
+The second comes from `noPropertyAccessFromIndexSignature`, and it is the more interesting one. The flag makes index-signature reads look different (`env["PORT"]`) from reads of declared properties (`env.PORT`), and that difference just pointed at an unchecked boundary. The next section deals with it.
+
+Adopt both, and four of the six that cost nothing; they protect code that has not been written yet. Leave `noUnusedLocals` and `noUnusedParameters` to the linter, which can be told to ignore names such as `_event`:
+
+```json title="tsconfig.base.json"
+{
+  "compilerOptions": {
+    "target": "es2023",
+    "lib": ["es2023"],
+    "module": "nodenext",
+    "composite": true,
+    "rewriteRelativeImportExtensions": true,
+    "verbatimModuleSyntax": true,
+    "erasableSyntaxOnly": true,
+    "strict": true,
+    "noUncheckedIndexedAccess": true,
+    "exactOptionalPropertyTypes": true,
+    "noPropertyAccessFromIndexSignature": true,
+    "noImplicitOverride": true,
+    "noImplicitReturns": true,
+    "noFallthroughCasesInSwitch": true,
+    "types": []
+  }
+}
+```
+
+## Boundaries
+
+List every input, then find its check:
+
+| Input | Where | Checked by |
+|---|---|---|
+| POST body | `server/http.ts` | `readJson` (size, JSON), then `parseCreateLink` |
+| URL path | `server/http.ts` | regular expression, then `toShortCode` |
+| API response | `client/client.ts` | `parseLink` |
+| Form field | `client/client.ts` | `instanceof HTMLInputElement`, then `checkUrl` |
+| `PORT` | `server/main.ts` | nothing: `Number(process.env.PORT ?? 3000)` |
+
+Four boundaries are sound; `PORT` is not. `Number` turns any text into a number or `NaN`, and the two failures look nothing alike:
+
+```bash frame="terminal"
+npm run build
+PORT=eighty node dist/server/main.js
+PORT= node dist/server/main.js
+```
+
+```text
+RangeError [ERR_SOCKET_BAD_PORT]: options.port should be >= 0 and < 65536. Received type number (NaN).
+Link shortener on http://localhost:0/
+```
+
+(The first run also prints a stack trace, trimmed here.) The first is a crash deep inside Node. The second is worse: `Number("")` is `0`, so the server listens on a random port and tells you it is on port 0. A parser in its own module fixes both:
+
+```ts title="server/config.ts"
+export function readPort(env: NodeJS.ProcessEnv): number {
+  const text = env["PORT"] ?? "3000";
+  const port = Number(text);
+  if (!/^\d+$/.test(text) || port < 1 || port > 65_535) {
+    throw new Error(`PORT must be a number from 1 to 65535, got "${text}"`);
+  }
+  return port;
+}
+```
+
+The entry point reads the environment once:
+
+```ts title="server/main.ts"
+import { readPort } from "./config.ts";
+import { createApp } from "./http.ts";
+import { createStore } from "./store.ts";
+
+const port = readPort(process.env);
+createApp(createStore()).listen(port, () => {
+  console.log(`Link shortener on http://localhost:${port}/`);
+});
+```
+
+Both bad values now stop the server with `Error: PORT must be a number from 1 to 65535`, followed by the value it got. A test keeps it that way:
+
+```ts title="test/config.test.ts"
+import assert from "node:assert/strict";
+import { it } from "node:test";
+import { readPort } from "../server/config.ts";
+
+it("reads PORT, with 3000 as the default", () => {
+  assert.equal(readPort({}), 3000);
+  assert.equal(readPort({ PORT: "8080" }), 8080);
+});
+
+it("rejects a PORT that is not a port number", () => {
+  for (const PORT of ["", "eighty", "80.5", "0", "70000"]) {
+    assert.throws(() => readPort({ PORT }), /PORT must be a number/);
+  }
+});
+```
+
+## Type tests for the shared API
+
+`shared/` is a contract between server and client. Its runtime tests cover what the functions do; type tests cover what their types promise, so a change to a signature is a decision, not an accident. `test/api.types.ts` is checked by `tsc -b` with the test project, and never run:
+
+```ts title="test/api.types.ts"
+import type { CreateLink, Link } from "../shared/api.ts";
+import type { parseCreateLink, parseLink } from "../shared/api.ts";
+import type { ShortCode, toShortCode } from "../shared/links.ts";
+
+type Equal<A, B> =
+  (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2
+    ? true
+    : false;
+type Expect<T extends true> = T;
+type Parsed = Extract<ReturnType<typeof parseCreateLink>, { ok: true }>;
+```
+
+`import type` can name a function, for use with `typeof`, without importing its code. The tests themselves:
+
+```ts title="test/api.types.ts (continued)"
+export type Tests = [
+  Expect<Equal<ReturnType<typeof toShortCode>, ShortCode | null>>,
+  Expect<Equal<ReturnType<typeof parseLink>, Link | null>>,
+  Expect<Equal<Parsed["value"], CreateLink>>,
+];
+
+// @ts-expect-error a plain string is not a ShortCode
+export const code: ShortCode = "g8";
+```
+
+The last line tests the brand: if someone weakened `ShortCode` to `string`, the comment would be unused and the build would fail with TS2578.
+
+## One check for CI
+
+Add a script that runs both halves, so CI and developers run the same thing:
+
+```json title="package.json"
+"check": "tsc -b && npm test"
+```
+
+```bash frame="terminal"
+npm run check
+```
+
+```text
+ℹ tests 6
+ℹ suites 1
+ℹ pass 6
+ℹ fail 0
+```
+
+(Trimmed to the summary, from Node 26.) The workflow from the CI lesson then runs `npm ci` and `npm run check`.
+
+## The report
+
+A review ends in writing. For `lnk`:
+
+- **Escape hatches**: no `any` or `!`; five casts, three justified, one to test (`encodeId`), one to replace with a check.
+- **Flags**: eight tried, six adopted, two findings, both fixed.
+- **Boundaries**: five inputs; `PORT` was unchecked and could start the server on a random port. Fixed and tested.
+- **Type tests**: three for the shared API and one for the brand.
+- **CI**: one `check` script.
+
+The codebase was in good shape, and that is the usual result for code written carefully under `strict`. The real findings were at the edges: an input nobody thought of as input, and a flag that made it visible.
+
+## Exercises
+
+<Exercise title="What encodeId promises">
+
+`encodeId` returns a `ShortCode`, so it must never return an invalid one. Predict what the original returns for `-1` and `1.5`, then make it throw a `RangeError` for anything that is not a non-negative safe integer. Expected result: the original returns the string `"undefined"` for both, which the `ShortCode` pattern would reject; afterwards, `1000` gives `g8`, `0` gives `0`, and the two bad inputs print `RangeError: bad id: -1` and `RangeError: bad id: 1.5`.
+
+<Solution>
+
+`-1 % 62` is `-1` and `1.5 % 62` is `1.5`, and neither is a valid index, so `ALPHABET[...]` is `undefined`, and `undefined + ""` is `"undefined"`. `noUncheckedIndexedAccess` does not catch it, because `+` accepts `string | undefined`. Check the input once:
+
+```ts
+export function encodeId(n: number): ShortCode {
+  if (!Number.isSafeInteger(n) || n < 0) throw new RangeError(`bad id: ${n}`);
+  let code = "";
+  do {
+    code = ALPHABET.charAt(n % 62) + code;
+    n = Math.floor(n / 62);
+  } while (n > 0);
+  return code as ShortCode;
+}
+```
+
+`charAt` returns a `string`, which says what the guard has made true. A small program (`ex_rv_encode.ts` in the examples) prints:
+
+```text
+1000 g8
+0 0
+-1 RangeError: bad id: -1
+1.5 RangeError: bad id: 1.5
+```
+
+</Solution>
+
+</Exercise>
+
+<Exercise title="One cast fewer">
+
+Replace `request as AsyncIterable<Buffer>` in `readJson` with a check. Expected result: the cast search prints four lines instead of five, and `npm run check` still reports 6 passing tests.
+
+<Solution>
+
+`Buffer.isBuffer` is a type predicate, so it narrows the `any` chunk to `Buffer`:
+
+```ts
+  for await (const chunk of request) {
+    if (!Buffer.isBuffer(chunk)) throw new TypeError("expected Buffer chunks");
+    bytes += chunk.byteLength;
+```
+
+A string chunk would now become a 500 response with a clear log line, instead of a wrong byte count.
+
+</Solution>
+
+</Exercise>
+
+<Exercise title="A change only a type test sees">
+
+A colleague changes `parseLink` to return `Link | undefined` instead of `Link | null`, replacing each `return null`. Predict which parts of `npm run check` fail. Expected result: only `test/api.types.ts` fails to compile, with TS2344 on the `parseLink` line; the client and all six runtime tests are unaffected.
+
+<Solution>
+
+```bash frame="terminal"
+npx tsc -b --pretty false
+```
+
+```text
+test/api.types.ts(14,10): error TS2344: Type 'false' does not satisfy the constraint 'true'.
+```
+
+`client.ts` tests the result with `if (!link)`, which treats `null` and `undefined` alike, so nothing else notices. Code elsewhere that wrote `link === null` would break silently. The type test makes the change visible, and whoever makes it updates the test on purpose.
+
+</Solution>
+
+</Exercise>
+
+## The expert level in review
+
+The expert level opened the compiler: its phases, the native port in TypeScript 7, check-time performance, the compiler API and the language service. It then went through the type system itself, where it is unsound and why, how assignability and inference really work, where its limits are, and how to design APIs around all of that. This last module applied it at scale: monorepos, compiler upgrades, strictness rollouts and runtime boundaries, ending with a review.
+
+The habit that ties the level together is the one this project used: do not take a type on trust. Ask where it came from, measure what the compiler does with it, and make the important promises fail loudly when they break.

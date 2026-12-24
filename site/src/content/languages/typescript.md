@@ -9,7 +9,7 @@ latestVersionDate: "2026-07-08"
 versionLabel: "TypeScript"
 wikipedia: "https://en.wikipedia.org/wiki/TypeScript"
 summary: "JavaScript with a type system: the compiler checks your code before it runs, and then the types disappear."
-status: in-progress
+status: complete
 handwritten: true
 levels:
   beginner:
@@ -19,5 +19,5 @@ levels:
   advanced:
     blurb: Type-level programming, classes and decorators, declaration files, and compiling, bundling and shipping packages.
   expert:
-    blurb: Inside the compiler, the type system in depth, and TypeScript at scale.
+    blurb: Inside the compiler, the type system in depth, and TypeScript at scale, ending with a type-safety review of the advanced project.
 ---

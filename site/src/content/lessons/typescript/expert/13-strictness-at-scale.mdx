@@ -1,0 +1,337 @@
+---
+language: typescript
+level: expert
+module: TypeScript at scale
+order: 13
+title: Raising strictness in a large codebase
+description: Turn on a stricter compiler flag such as noUncheckedIndexedAccess across a large codebase without stopping other work, by measuring it per file, holding the count to a budget, or suppressing today's errors with a codemod and fixing them over time.
+minVersion: "5.0"
+objectives:
+  - Measure what a stricter flag would cost, in total and per file
+  - Hold the count to a per-file budget that can only go down
+  - Turn a flag on at once by suppressing today's errors with a codemod, and track the suppressions
+  - Choose between those approaches for a given flag and codebase
+estimatedMinutes: 40
+fundamentals: []
+---
+
+On a small project, turning on a flag is one commit: switch it on, fix the errors, merge. On a codebase with a few hundred thousand lines, the same flag can produce two thousand errors in files owned by a dozen teams. Nobody can fix them in one pull request, and a long-lived branch that tries will conflict with everything else.
+
+The [migration lesson](../../intermediate/migrating-js-to-ts/) introduced the idea of an error budget for one project. This lesson makes it a process that works at scale, using [`noUncheckedIndexedAccess`](../../intermediate/tsconfig-in-depth/) as the example. It is the flag teams most often want and most often postpone, because every `array[i]` and `record[key]` gains `| undefined`.
+
+## A small stand-in
+
+Four files stand in for the large codebase. Prices are looked up by SKU:
+
+```ts title="src/prices.ts"
+const prices: Record<string, number> = { A1: 250, B2: 1200 };
+
+export function priceOf(sku: string): number {
+  return prices[sku];
+}
+```
+
+Stock lines are parsed from CSV:
+
+```ts title="src/stock.ts"
+export type Item = { sku: string; name: string; qty: number };
+
+export function parseLine(line: string): Item {
+  const [sku, name, qty] = line.split(",");
+  return { sku: sku.trim(), name: name.trim(), qty: Number(qty) };
+}
+```
+
+A report reads the first item and adds up the stock:
+
+```ts title="src/report.ts"
+import { priceOf } from "./prices.ts";
+import type { Item } from "./stock.ts";
+
+export function first(items: Item[]): string {
+  return items[0].name;
+}
+
+export function value(items: Item[]): number {
+  let total = 0;
+  for (let i = 0; i < items.length; i++) {
+    total += items[i].qty * priceOf(items[i].sku);
+  }
+  return total;
+}
+```
+
+`src/main.ts` parses `"A1, tea, 4"` and `"B2, mug, 1"` and prints `tea 2200`. The project's `tsconfig.json` sets `"strict": true`, `"noEmit": true`, `"module": "nodenext"` and `"allowImportingTsExtensions": true`, with `"include": ["src"]`, and it type-checks cleanly. The include matters below: the rollout scripts live in the project root and must not count their own errors.
+
+## Measure first
+
+A command-line flag overrides the config, so you can see what a flag would report without changing any file:
+
+```bash frame="terminal"
+npx tsc --noEmit --pretty false --noUncheckedIndexedAccess \
+  | grep "error TS" | cut -d"(" -f1 | sort | uniq -c
+```
+
+```text
+      1 src/prices.ts
+      3 src/report.ts
+      2 src/stock.ts
+```
+
+Six errors in three files. In a real codebase, this per-file list is the planning document: it shows where the work is and who owns it. Run it for each flag you are considering, and start with the cheapest ones. A flag with 20 errors is an afternoon; one with 2,000 needs one of the approaches below.
+
+Look at the errors too, not only the numbers. Here, two of `report.ts`'s three errors come from the index loop, where `items[i]` cannot really be `undefined`. Rewriting it as `for (const item of items)` removes both, and that kind of fix is common: the flag pushes code towards safer forms, not only towards more checks.
+
+## A budget that only goes down
+
+The first approach changes no code. A second config turns the flag on, and CI holds each file's error count to a **budget**:
+
+```json title="tsconfig.strict.json"
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": { "noUncheckedIndexedAccess": true }
+}
+```
+
+The budget is a committed JSON file with today's counts: `"src/prices.ts": 1`, `"src/report.ts": 3` and `"src/stock.ts": 2`. A short script compares `tsc`'s output with it. Counting errors per file needs only the start of each line:
+
+```ts title="ratchet.ts"
+import { readFileSync } from "node:fs";
+
+type Counts = Record<string, number>;
+
+function countByFile(output: string): Counts {
+  const counts: Counts = {};
+  for (const line of output.split("\n")) {
+    const file = /^(.+?)\(\d+,\d+\): error TS\d+/.exec(line)?.[1];
+    if (file) counts[file] = (counts[file] ?? 0) + 1;
+  }
+  return counts;
+}
+
+const current = countByFile(readFileSync(0, "utf8"));
+const budget: Counts = JSON.parse(readFileSync("strict-budget.json", "utf8"));
+```
+
+Then every file in either list is compared. More errors than the budget fails; fewer means someone fixed something, and the budget should come down to match:
+
+```ts title="ratchet.ts (continued)"
+let over = 0;
+for (const file of new Set([...Object.keys(current), ...Object.keys(budget)])) {
+  const count = current[file] ?? 0;
+  const allowed = budget[file] ?? 0;
+  if (count > allowed) {
+    console.log(`${file}: budget ${allowed}, now ${count}`);
+    over++;
+  } else if (count < allowed) {
+    console.log(`${file}: budget ${allowed}, now ${count}: lower the budget`);
+  }
+}
+console.log(over === 0 ? "within budget" : `${over} file(s) over budget`);
+if (over > 0) process.exitCode = 1;
+```
+
+The script decides by its own exit code, not `tsc`'s, which is non-zero whenever there is any error. Suppose that, in one pull request, `report.ts` gets the `for...of` loop and `prices.ts` gains a new function that compares `prices[a] < prices[b]`:
+
+```bash frame="terminal"
+npx tsc -p tsconfig.strict.json --pretty false | node ratchet.ts
+```
+
+```text
+src/prices.ts: budget 1, now 3
+src/report.ts: budget 3, now 1: lower the budget
+1 file(s) over budget
+```
+
+CI fails on `prices.ts`, the new code, and asks for `report.ts`'s budget to be lowered to 1, so the improvement cannot be lost later. A file missing from the budget has a budget of 0, so new files must be clean from the start.
+
+The budget's weakness is that the flag is off in the main config: editors and the everyday `tsc` run do not show the new errors, so developers meet them only in CI.
+
+## Suppress now, fix later
+
+The second approach turns the flag on in the main config today. A codemod writes a `// @ts-expect-error` comment above every line that has an error, so the build passes and every *new* line is checked with the flag at once. It reads the same `tsc` output and collects the line numbers per file:
+
+```ts title="suppress.ts"
+import { readFileSync, writeFileSync } from "node:fs";
+
+const note = process.argv[2] ?? "strict rollout";
+const rows = new Map<string, Set<number>>();
+for (const line of readFileSync(0, "utf8").split("\n")) {
+  const match = /^(.+?)\((\d+),\d+\): error TS\d+/.exec(line);
+  if (!match?.[1] || !match[2]) continue;
+  const set = rows.get(match[1]) ?? new Set<number>();
+  rows.set(match[1], set.add(Number(match[2])));
+}
+```
+
+Then it inserts the comments from the bottom of each file up, so the line numbers it has not reached yet stay valid:
+
+```ts title="suppress.ts (continued)"
+for (const [file, lines] of rows) {
+  const source = readFileSync(file, "utf8").split("\n");
+  for (const row of [...lines].sort((a, b) => b - a)) {
+    const indent = /^\s*/.exec(source[row - 1] ?? "")?.[0] ?? "";
+    source.splice(row - 1, 0, `${indent}// @ts-expect-error ${note}`);
+  }
+  writeFileSync(file, source.join("\n"));
+  console.log(`${file}: ${lines.size} line(s)`);
+}
+```
+
+Commit first, so the change is easy to review and to undo:
+
+```bash frame="terminal"
+npx tsc -p tsconfig.strict.json --pretty false \
+  | node suppress.ts "noUncheckedIndexedAccess rollout"
+```
+
+```text
+src/prices.ts: 1 line(s)
+src/report.ts: 2 line(s)
+src/stock.ts: 1 line(s)
+```
+
+Six errors needed four comments, because one comment covers every error on the line below it. Now move `"noUncheckedIndexedAccess": true` into `tsconfig.json` and delete `tsconfig.strict.json`. This step is not optional: with the flag off, all four comments are unused, and `tsc` reports each with TS2578.
+
+The comments are now the budget. Because they name the flag, one search counts them:
+
+```bash frame="terminal"
+grep -rc "@ts-expect-error noUncheckedIndexedAccess" src | grep -v ":0"
+```
+
+```text
+src/prices.ts:1
+src/report.ts:2
+src/stock.ts:1
+```
+
+Unlike `@ts-ignore`, a `@ts-expect-error` comment fails the build once the line below it is fixed, so the count cannot overstate the work left. Teams usually chart this number and fix a file whenever they change it for other reasons.
+
+## Choosing
+
+- **Few errors, or errors in few files**: fix them in one change.
+- **Many errors, and the flag mainly catches bugs in new code**: suppress and switch on. New code is protected from today. This suits `noUncheckedIndexedAccess`, `noImplicitOverride` and `noImplicitReturns`.
+- **Many errors, and fixing them changes types that other code relies on**: use a budget. `exactOptionalPropertyTypes` is like that, because fixing one interface can move errors into its callers.
+
+## Common pitfalls
+
+- **Including only "migrated" folders in the strict config.** `include` decides where checking starts, not where it stops: files imported from those folders are checked and reported too.
+- **Comments with no reason.** `// @ts-expect-error` alone cannot be counted per flag or understood later. typescript-eslint's [`ban-ts-comment`](https://typescript-eslint.io/rules/ban-ts-comment/) rule can require a description.
+- **Fixing with `!`.** `items[0]!.name` silences the flag without handling the empty case. That moves the error count down and the bug count up.
+- **Codemods and multi-line code.** A comment inserted inside a template literal or JSX becomes text. Review the diff and run the build before committing.
+- **Budgets that never come down.** If CI does not ask for the lower number, the next regression uses up an earlier fix.
+
+## Exercises
+
+<Exercise title="Fix the stand-in">
+
+Fix all six errors in `src/` under `noUncheckedIndexedAccess`, without `!` or `as`. `priceOf` should throw for an unknown SKU, `parseLine` should throw when a field is missing, and `first` should return `"(none)"` for an empty list. Expected result: `npx tsc -p tsconfig.strict.json` reports nothing, and `node src/main.ts` still prints `tea 2200`.
+
+<Solution>
+
+Check a looked-up value before using it:
+
+```ts title="src/prices.ts"
+const prices: Record<string, number> = { A1: 250, B2: 1200 };
+
+export function priceOf(sku: string): number {
+  const price = prices[sku];
+  if (price === undefined) throw new Error(`unknown SKU: ${sku}`);
+  return price;
+}
+```
+
+Destructured fields from `split` are each `string | undefined`:
+
+```ts title="src/stock.ts"
+export type Item = { sku: string; name: string; qty: number };
+
+export function parseLine(line: string): Item {
+  const [sku, name, qty] = line.split(",");
+  if (sku === undefined || name === undefined || qty === undefined) {
+    throw new Error(`expected 3 fields: ${line}`);
+  }
+  return { sku: sku.trim(), name: name.trim(), qty: Number(qty) };
+}
+```
+
+`for...of` gives each element with its type, so the loop needs no checks:
+
+```ts title="src/report.ts"
+import { priceOf } from "./prices.ts";
+import type { Item } from "./stock.ts";
+
+export function first(items: Item[]): string {
+  return items[0]?.name ?? "(none)";
+}
+
+export function value(items: Item[]): number {
+  let total = 0;
+  for (const item of items) total += item.qty * priceOf(item.sku);
+  return total;
+}
+```
+
+</Solution>
+
+</Exercise>
+
+<Exercise title="Writing the budget">
+
+Writing `strict-budget.json` by hand does not scale. Add a `--write` option to `ratchet.ts` that saves the current counts, with the file names sorted so that diffs stay small, and prints the total. Expected result: on the original `src/`, `npx tsc -p tsconfig.strict.json --pretty false | node ratchet.ts --write` prints `wrote strict-budget.json: 6 errors` and writes the three counts; a second run without `--write` prints `within budget`.
+
+<Solution>
+
+Add `writeFileSync` to the import, and insert this after `current` is computed (the full file is `ex_sa_write.ts` in the examples):
+
+```ts
+if (process.argv.includes("--write")) {
+  const sorted = Object.fromEntries(Object.entries(current).sort());
+  writeFileSync("strict-budget.json", JSON.stringify(sorted, null, 2) + "\n");
+  const total = Object.values(current).reduce((sum, n) => sum + n, 0);
+  console.log(`wrote strict-budget.json: ${total} errors`);
+  process.exit(0);
+}
+```
+
+Run it whenever the budget goes down, and commit the result with the fix.
+
+</Solution>
+
+</Exercise>
+
+<Exercise title="A fix that forgot the comment">
+
+After the codemod, a colleague rewrites a suppressed function as below and leaves the comment in place. Predict what `tsc` reports with `noUncheckedIndexedAccess` on. Expected result: one error, TS2578 at line 2, column 3.
+
+```ts title="sa_unused.ts"
+export function first(names: string[]): string {
+  // @ts-expect-error noUncheckedIndexedAccess rollout
+  return names[0] ?? "(none)";
+}
+```
+
+<Solution>
+
+```bash frame="terminal"
+npx tsc --noEmit --pretty false
+```
+
+```text
+sa_unused.ts(2,3): error TS2578: Unused '@ts-expect-error' directive.
+```
+
+`names[0] ?? "(none)"` is a `string` whether or not the element exists, so the line no longer has an error and the comment must go. This is the reason to prefer `@ts-expect-error` over `@ts-ignore` for a rollout: the count of comments is always the count of lines still to fix.
+
+</Solution>
+
+</Exercise>
+
+## Summary
+
+- Measure a flag before switching it on: `tsc --noEmit --<flag>`, counted per file.
+- A budget keeps the flag in a second config and fails CI when any file's count rises; lower the budget whenever a count falls.
+- Suppressing with a codemod turns the flag on today; named `@ts-expect-error` comments become the count of work left, and TS2578 keeps it honest.
+- Fix with real checks and safer forms such as `for...of`, not with `!`.
+
+Next: keeping types honest where data enters the program.

@@ -1,0 +1,325 @@
+---
+language: typescript
+level: expert
+module: TypeScript at scale
+order: 11
+title: Monorepos and workspaces
+description: Keep several TypeScript packages in one repository with npm workspaces, one shared tsconfig base written with ${configDir}, and project references that check each package once.
+minVersion: "6.0"
+objectives:
+  - Link packages in one repository with npm workspaces and import them by name
+  - Share one tsconfig base between packages with `extends` and `${configDir}`
+  - Connect the packages with project references and check them with `tsc -b`
+  - Show which files a package's program reads, and why references change that
+estimatedMinutes: 40
+fundamentals: []
+---
+
+The [project references lesson](../../advanced/project-references/) split one program into projects that import each other through relative paths. A **monorepo** goes a step further: each part is a package with its own `package.json` and its own name, and the others import it by that name, as if it came from npm. You can then version, test and later publish packages separately, while one change can still touch all of them.
+
+Three tools carry the load, and each does one job. npm links the packages, Node runs them, and `tsc` checks them.
+
+## The layout
+
+A small shop with three packages: `money` handles amounts, `cart` totals a cart, and `app` uses both.
+
+```text
+shop/
+  package.json          workspaces, scripts, devDependencies
+  tsconfig.base.json    options every package shares
+  tsconfig.json         the list of packages, for tsc -b
+  packages/money/       package.json, tsconfig.json, src/index.ts
+  packages/cart/        package.json, tsconfig.json, src/index.ts
+  packages/app/         package.json, tsconfig.json, src/main.ts
+```
+
+The root `package.json` is private (it is never published) and names the folders that hold packages:
+
+```json title="package.json"
+{
+  "name": "shop",
+  "private": true,
+  "type": "module",
+  "workspaces": ["packages/*"],
+  "scripts": {
+    "check": "tsc -b",
+    "start": "node packages/app/src/main.ts"
+  },
+  "devDependencies": {
+    "@types/node": "26.6.6",
+    "typescript": "7.0.2"
+  }
+}
+```
+
+Tools such as `typescript` are installed once, at the root, so every package uses the same compiler.
+
+## A package that exports its source
+
+`money` uses a [branded type](../../advanced/branded-types/) so that cents cannot be mixed up with other numbers:
+
+```ts title="packages/money/src/index.ts"
+declare const brand: unique symbol;
+export type Cents = number & { readonly [brand]: "Cents" };
+
+export function cents(amount: number): Cents {
+  if (!Number.isInteger(amount)) throw new RangeError(`bad cents: ${amount}`);
+  return amount as Cents;
+}
+
+export function format(amount: Cents): string {
+  return `$${(amount / 100).toFixed(2)}`;
+}
+```
+
+Its `package.json` gives it a name and points `exports` straight at the TypeScript file:
+
+```json title="packages/money/package.json"
+{
+  "name": "@shop/money",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "exports": { ".": "./src/index.ts" }
+}
+```
+
+Pointing at source means there is nothing to build before running. Node strips the types as it loads the file. That works here and not for a package downloaded from npm: Node refuses to strip types in files under `node_modules`, and a workspace package is only *linked* from there. Node follows the link to the real path, `packages/money/src/index.ts`, which is outside. A package you [publish](../../advanced/publishing-typed-packages/) must ship JavaScript and `.d.ts` files instead.
+
+`cart` names `money` as a dependency, with its version:
+
+```json title="packages/cart/package.json"
+{
+  "name": "@shop/cart",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "exports": { ".": "./src/index.ts" },
+  "dependencies": { "@shop/money": "1.0.0" }
+}
+```
+
+It imports `money` by name, never by a path into another folder:
+
+```ts title="packages/cart/src/index.ts"
+import { cents, type Cents } from "@shop/money";
+
+export type Line = { name: string; price: Cents; quantity: number };
+
+export function total(lines: readonly Line[]): Cents {
+  return cents(lines.reduce((sum, l) => sum + l.price * l.quantity, 0));
+}
+```
+
+`app` has no `exports`, because nothing imports it. Its `package.json` lists `"@shop/cart": "1.0.0"` and `"@shop/money": "1.0.0"` under `dependencies`, and its program uses both:
+
+```ts title="packages/app/src/main.ts"
+import { total, type Line } from "@shop/cart";
+import { cents, format } from "@shop/money";
+
+const lines: Line[] = [
+  { name: "tea", price: cents(450), quantity: 2 },
+  { name: "mug", price: cents(1200), quantity: 1 },
+];
+console.log(`${lines.length} lines, total ${format(total(lines))}`);
+```
+
+## Linking with npm workspaces
+
+One `npm install` at the root installs the tools and links every workspace into `node_modules`:
+
+```bash frame="terminal"
+npm install
+ls -l node_modules/@shop
+```
+
+```text
+lrwxrwxrwx 1 you you 18 Dec 24 10:07 app -> ../../packages/app
+lrwxrwxrwx 1 you you 19 Dec 24 10:07 cart -> ../../packages/cart
+lrwxrwxrwx 1 you you 20 Dec 24 10:07 money -> ../../packages/money
+```
+
+Those are symbolic links, so an edit in `packages/money` is seen at once by everything that imports it. `npm ls @shop/money` shows who depends on the package. The program runs from the root, on Node 22.18 or later:
+
+```bash frame="terminal"
+npm start
+```
+
+```text
+2 lines, total $21.00
+```
+
+## One base config for every package
+
+Every package needs the same compiler options, with its own folders. A base file in the root does that with `${configDir}`, which stands for the folder of the `tsconfig.json` being compiled, not the folder of the base ([intermediate lesson](../../intermediate/tsconfig-in-depth/)):
+
+```json title="tsconfig.base.json"
+{
+  "compilerOptions": {
+    "target": "esnext",
+    "module": "nodenext",
+    "strict": true,
+    "types": ["node"],
+    "composite": true,
+    "emitDeclarationOnly": true,
+    "verbatimModuleSyntax": true,
+    "rootDir": "${configDir}/src",
+    "outDir": "${configDir}/dist"
+  },
+  "include": ["${configDir}/src"]
+}
+```
+
+`composite` makes each package referenceable. Node runs the source, so the only output needed is declaration files, which is what `emitDeclarationOnly` writes to each package's `dist/`. `${configDir}` arrived in TypeScript 5.5. Without it, `"include": ["src"]` would mean the *root's* `src` for every package, and the build stops with TS18003, "No inputs were found in config file".
+
+Each package's `tsconfig.json` is then one line, plus its references. `money` has none: `{ "extends": "../../tsconfig.base.json" }`. `cart` refers to `money`:
+
+```json title="packages/cart/tsconfig.json"
+{
+  "extends": "../../tsconfig.base.json",
+  "references": [{ "path": "../money" }]
+}
+```
+
+`app` refers to both, and the root `tsconfig.json` lists all three with `"files": []`, exactly as in the project references lesson.
+
+## Checking with tsc -b
+
+`npm run check` runs `tsc -b`, which builds the packages in dependency order:
+
+```bash frame="terminal"
+npx tsc -b --verbose
+```
+
+```text
+10:07:54 AM - Projects in this build:
+    * packages/money/tsconfig.json
+    * packages/cart/tsconfig.json
+    * packages/app/tsconfig.json
+    * tsconfig.json
+```
+
+(The full output also says why each package was built.) Each package now has a `dist/index.d.ts` and a `tsconfig.tsbuildinfo` beside its `tsconfig.json`. Add `dist/` and `*.tsbuildinfo` to `.gitignore`.
+
+The references decide which files each package's program reads. `--listFilesOnly` prints them without checking anything:
+
+```bash frame="terminal"
+npx tsc -p packages/cart --listFilesOnly | grep -o "packages/.*"
+```
+
+```text
+packages/money/dist/index.d.ts
+packages/cart/src/index.ts
+```
+
+The import of `@shop/money` resolves to `packages/money/src/index.ts`, but because `money` is a referenced project, `tsc` reads its declaration file instead. Remove the reference and run the command again: the list shows `packages/money/src/index.ts`, and `cart`'s program type-checks `money`'s source a second time, with `cart`'s options. In a repository with fifty packages, that is the difference between checking each package once and checking popular packages dozens of times.
+
+## Common pitfalls
+
+- **`workspace:*` versions.** pnpm and Yarn accept `"@shop/money": "workspace:*"`; npm stops with `EUNSUPPORTEDPROTOCOL`. Use the package's version.
+- **Using a package you did not declare.** npm links every workspace into the root `node_modules`, so `app` can import `@shop/cart` even when its `package.json` does not list it. It works until someone publishes `app` or moves it. List every dependency.
+- **Relative paths across packages.** `import "../../money/src/index.ts"` bypasses `exports` and the reference. Import by package name.
+- **A path in the base config without `${configDir}`.** Paths in an extended file are relative to that file, so `"outDir": "dist"` sends every package's output into one root `dist/`.
+- **Forgetting `npm install` after adding a package.** Until the link exists, `tsc` reports TS2307 and Node throws `ERR_MODULE_NOT_FOUND`.
+
+## Exercises
+
+<Exercise title="A fourth package">
+
+Add a package `@shop/tax` that depends on `money` and exports `tax(amount: Cents, percent: number): Cents`, rounding to whole cents. Use it from a new `packages/app/src/receipt.ts` that prints the subtotal, 8% tax and the amount due for the same two lines as `main.ts`. Expected result: `npx tsc -b --verbose` lists four packages before `tsconfig.json`, and `node packages/app/src/receipt.ts` prints `$21.00 + $1.68 tax = $22.68`.
+
+<Solution>
+
+`packages/tax/package.json` is a copy of `cart`'s with the name `@shop/tax`, and its `tsconfig.json` refers to `../money`. The code:
+
+```ts title="packages/tax/src/index.ts"
+import { cents, type Cents } from "@shop/money";
+
+export function tax(amount: Cents, percent: number): Cents {
+  return cents(Math.round((amount * percent) / 100));
+}
+```
+
+Add `"@shop/tax": "1.0.0"` to `app`'s dependencies, `{ "path": "../tax" }` to its references and `{ "path": "packages/tax" }` to the root `tsconfig.json`. Run `npm install` to create the link. Then:
+
+```ts title="packages/app/src/receipt.ts"
+import { total, type Line } from "@shop/cart";
+import { cents, format } from "@shop/money";
+import { tax } from "@shop/tax";
+
+const lines: Line[] = [
+  { name: "tea", price: cents(450), quantity: 2 },
+  { name: "mug", price: cents(1200), quantity: 1 },
+];
+const subtotal = total(lines);
+const vat = tax(subtotal, 8);
+const due = cents(subtotal + vat);
+console.log(`${format(subtotal)} + ${format(vat)} tax = ${format(due)}`);
+```
+
+```text
+$21.00 + $1.68 tax = $22.68
+```
+
+</Solution>
+
+</Exercise>
+
+<Exercise title="What the program reads">
+
+In `shop` (three packages, built), predict the output of `npx tsc -p packages/app --listFilesOnly | grep -o "packages/.*"` three times: with `app`'s two references, with none, and with only the reference to `cart`. Expected result: three lines each time; only the version without references lists `src` files from other packages.
+
+<Solution>
+
+With both references:
+
+```text
+packages/money/dist/index.d.ts
+packages/cart/dist/index.d.ts
+packages/app/src/main.ts
+```
+
+With none, both packages' sources are read and checked again:
+
+```text
+packages/money/src/index.ts
+packages/cart/src/index.ts
+packages/app/src/main.ts
+```
+
+With only `cart`, the list is the same as with both. References are followed through: `cart` refers to `money`, so `app` also reads `money`'s declarations. List `money` anyway, because `app` imports it directly and should not depend on how `cart` is configured.
+
+</Solution>
+
+</Exercise>
+
+<Exercise title="A pnpm habit">
+
+A colleague used to pnpm writes `"@shop/money": "workspace:*"` in `cart`'s dependencies. Predict what `npm install` does, then fix it. Expected result: npm fails with error code `EUNSUPPORTEDPROTOCOL`; with `"1.0.0"` the install succeeds and `npm start` prints `2 lines, total $21.00`.
+
+<Solution>
+
+```bash frame="terminal"
+npm install
+```
+
+```text
+npm error code EUNSUPPORTEDPROTOCOL
+npm error Unsupported URL Type "workspace:": workspace:*
+```
+
+npm (tested: 10.9, bundled with Node 22, and 11.20, bundled with Node 26) does not know the `workspace:` protocol. A plain version that the workspace package satisfies (`"1.0.0"`, or `"*"`) makes npm link the local package.
+
+</Solution>
+
+</Exercise>
+
+## Summary
+
+- npm workspaces link every package under `packages/` into `node_modules`, so packages import each other by name.
+- An internal package can export its `.ts` source: Node follows the link out of `node_modules` and strips the types. Published packages ship JavaScript.
+- One base config with `${configDir}` gives every package its own `src`, `dist` and `include`.
+- Project references make each package's program read its dependencies' declaration files, so every package is checked once, in order, by `tsc -b`.
+- Import by name, declare every dependency, and use plain versions with npm.
+
+Next: upgrading a codebase from TypeScript 5.x through 6.0 to 7.0.

@@ -1,0 +1,327 @@
+---
+language: typescript
+level: expert
+module: TypeScript at scale
+order: 12
+title: Upgrading from 5.x to 6.0 to 7.0
+description: Move a TypeScript 5.x project to 7.0 through 6.0, using 6.0's deprecation errors as the to-do list, ignoreDeprecations as a short bridge, the ts5to6 codemod for baseUrl and rootDir, and a final config that every version accepts.
+minVersion: "7.0"
+objectives:
+  - Use TypeScript 6.0's errors as the list of changes a 7.0 upgrade needs
+  - Know what `ignoreDeprecations` does in 5.9, 6.0 and 7.0
+  - Run the `ts5to6` codemod and check what it changed
+  - Replace an ES5 target, `node10` resolution, `downlevelIteration` and `baseUrl`
+estimatedMinutes: 40
+fundamentals: []
+---
+
+TypeScript 7.0 removes every option that 6.0 deprecated ([6.0 release notes, "Preparing for TypeScript 7.0"](https://www.typescriptlang.org/docs/handbook/release-notes/typescript-6-0.html)). 6.0 exists to make that step safe: it still accepts the old options, but reports each one as an error that says what will break. So the plan is the same for any codebase: move to 6.0, clear its list, then move to 7.0.
+
+## The project
+
+`wordcount` was set up years ago and builds without complaint on TypeScript 5.9.3:
+
+```json title="tsconfig.json"
+{
+  "compilerOptions": {
+    "target": "es5",
+    "lib": ["es2015"],
+    "module": "esnext",
+    "moduleResolution": "node",
+    "downlevelIteration": true,
+    "baseUrl": ".",
+    "outDir": "dist",
+    "strict": true,
+    "esModuleInterop": true
+  },
+  "include": ["src"]
+}
+```
+
+Its `package.json` has `"type": "module"`, `"build": "tsc"` and `"start": "node dist/main.js"`. The code counts words:
+
+```ts title="src/lib/tally.ts"
+export type Counts = Map<string, number>;
+
+export function tally(words: readonly string[]): Counts {
+  const counts: Counts = new Map();
+  for (const word of words) {
+    counts.set(word, (counts.get(word) ?? 0) + 1);
+  }
+  return counts;
+}
+```
+
+The entry point prints one line per word:
+
+```ts title="src/main.ts"
+import { tally, type Counts } from "./lib/tally.js";
+
+function report(counts: Counts): string[] {
+  const lines: string[] = [];
+  for (const [word, count] of counts) lines.push(`${word} ${count}`);
+  return lines;
+}
+
+const words = process.argv.slice(2);
+console.log(report(tally(words)).join("\n"));
+```
+
+```bash frame="terminal"
+npm run build && node dist/main.js to be or not to be
+```
+
+```text
+to 2
+be 2
+or 1
+not 1
+```
+
+Before changing anything, commit, and keep this output: it is how you will know that the upgraded build still behaves the same.
+
+## Step 1: let 6.0 write the list
+
+Install 6.0 alone and build:
+
+```bash frame="terminal"
+npm install -D typescript@6.0.3
+npx tsc --pretty false
+```
+
+Each error also says how to silence it, which is trimmed here:
+
+```text
+tsconfig.json(3,15): error TS5107: Option 'target=ES5' is deprecated and will stop functioning in TypeScript 7.0.
+tsconfig.json(6,25): error TS5107: Option 'moduleResolution=node10' is deprecated and will stop functioning in TypeScript 7.0.
+tsconfig.json(7,5): error TS5101: Option 'downlevelIteration' is deprecated and will stop functioning in TypeScript 7.0.
+tsconfig.json(8,5): error TS5101: Option 'baseUrl' is deprecated and will stop functioning in TypeScript 7.0.
+tsconfig.json(9,5): error TS5011: The common source directory of 'tsconfig.json' is './src'. The 'rootDir' setting must be explicitly set to this or another path to adjust your output's file layout.
+```
+
+That is the to-do list: four deprecated options, and one default that changed. `rootDir` used to be the common folder of all input files (`src`). From 6.0 it is the folder of `tsconfig.json`, so without a setting `dist/main.js` would become `dist/src/main.js` and `npm start` would fail. TS5011 catches that before it happens.
+
+These are not the only new defaults. `strict` is now on, `types` is `[]`, and `target` follows the current year; the [tsconfig lesson](../../intermediate/tsconfig-in-depth/) lists them. Here, `strict` was already set, and `types` shows up once the config errors are gone.
+
+## A bridge, not a fix
+
+`"ignoreDeprecations": "6.0"` turns the four deprecation errors off, so a team can land the compiler bump first and fix the config in the next change. It is a bridge with a short life:
+
+- 6.0 accepts it and builds as before, but TS5011 stays: a changed default is not a deprecation.
+- 5.9 rejects the value with TS5103, "Invalid value for '--ignoreDeprecations'", so it must land in the same commit as the version bump.
+- 7.0 ignores it. The options it covered are gone, and each one is an error again.
+
+## Step 2: the codemod
+
+The 6.0 release notes point to an experimental tool, [`ts5to6`](https://github.com/andrewbranch/ts5to6), for the two changes that are hardest to do by hand. It is published as `@andrewbranch/ts5to6`, and it edits `tsconfig.json` files in place, following `extends` and `references`:
+
+```bash frame="terminal"
+npx @andrewbranch/ts5to6 --fixBaseUrl .
+npx @andrewbranch/ts5to6 --fixRootDir .
+```
+
+Each run ends with a summary of what it changed:
+
+```text
+✓ Modified 1 file:
+  ✓ tsconfig.json
+      • removed baseUrl (1x)
+✓ Modified 1 file:
+  ✓ tsconfig.json
+      • add rootDir to existing compilerOptions (1x)
+```
+
+`git diff` shows the result: `"baseUrl": "."` is gone, and `"rootDir": "./src"` keeps the 5.x output layout. When `paths` relied on `baseUrl`, `--fixBaseUrl` also rewrites each entry to start with `./`, since `paths` entries are now relative to the config file. Read the diff anyway; "experimental" is the tool's own description, and the third exercise shows a case where its change leaves the build broken.
+
+## Step 3: the rest by hand
+
+Three errors are left, and each has one modern replacement:
+
+- **`target: es5`**: the lowest target is now ES2015. Pick the version your oldest runtime supports. Node 22 runs ES2023, so `"target": "es2023"`, and drop `lib`, which then follows `target`.
+- **`downlevelIteration`** only changed how ES5 output loops over iterables. With an ES2015 target or later, `for...of` is emitted as it is, so delete it.
+- **`moduleResolution: node`** (`node10`) predates `exports` in `package.json` and ES modules in Node. For code that Node runs, set `"module": "nodenext"`, which implies `"moduleResolution": "nodenext"`. Code for a bundler uses `"module": "esnext"` with `"moduleResolution": "bundler"`.
+
+`esModuleInterop` can go too, because it is always on. Building with 6.0 now reports the default that was left:
+
+```text
+src/main.ts(9,15): error TS2591: Cannot find name 'process'. Do you need to install type definitions for node? Try `npm i --save-dev @types/node` and then add 'node' to the types field in your tsconfig.
+```
+
+`types` is `[]` now, so `@types/node` is installed but no longer loaded. (`console` still type-checks only because, with no `lib` setting, the default library includes `dom`.) The finished config:
+
+```json title="tsconfig.json"
+{
+  "compilerOptions": {
+    "target": "es2023",
+    "module": "nodenext",
+    "types": ["node"],
+    "rootDir": "./src",
+    "outDir": "dist",
+    "strict": true
+  },
+  "include": ["src"]
+}
+```
+
+Every option in it means the same in 5.9, 6.0 and 7.0, and all three build the project without errors and print the same four lines. That has a practical use: the config change can be reviewed and merged on its own, before anyone touches the compiler version.
+
+## Step 4: 7.0
+
+```bash frame="terminal"
+npm install -D typescript@7.0.2
+npm run build && node dist/main.js to be or not to be
+```
+
+```text
+to 2
+be 2
+or 1
+not 1
+```
+
+Had you skipped 6.0, 7.0 would have reported the same options as removed, with TS5108 and TS5102 ("Option 'baseUrl' has been removed. Please remove it from your configuration."). The list is the same; what 6.0 adds is a release in which the old options still work, so the fixes can land one at a time.
+
+Two checks remain before the upgrade is done.
+
+**Compare the output.** For a library, diff the declaration files the two compilers write. Build with 6.0 and `--stableTypeOrdering`, so that [union order](../native-compiler/) does not hide real changes:
+
+```bash frame="terminal"
+npx -p typescript@6.0.3 tsc --declaration --emitDeclarationOnly \
+  --stableTypeOrdering --outDir d6
+npx tsc --declaration --emitDeclarationOnly --outDir d7
+diff -r d6 d7 && echo "no differences"
+```
+
+```text
+no differences
+```
+
+**Find the tools that load the compiler.** A linter or code generator that calls the compiler API breaks on 7.0, which has no stable JavaScript API yet. `npm ls typescript` lists every package that depends on it. Give those tools 6.0 under an alias, as the [compiler API lesson](../compiler-api/) shows, and use `tsc` 7 for the build.
+
+## Common pitfalls
+
+- **Leaving `ignoreDeprecations` in place.** It hides the list without shortening it, and 7.0 ignores it.
+- **Accepting a codemod's diff unread.** Check each change, and build with both compilers afterwards.
+- **Expecting `paths` to change the output.** `paths` tells the checker where files are; it never rewrites import specifiers. If the code only ran through a bundler or a loader that understood them, it still needs one.
+- **Comparing output across a `target` change.** The ES5 output used helper functions such as `__values`; ES2023 output keeps `for...of`. Compare what the program does, not its text.
+- **Upgrading tools and compiler in one go.** When something breaks, you will not know which change did it.
+
+## Exercises
+
+<Exercise title="Three versions, one option">
+
+Take the original `wordcount` config and add `"ignoreDeprecations": "6.0"`. Predict what `npx tsc --noEmit --pretty false` reports on 5.9.3, 6.0.3 and 7.0.2. Expected result: 5.9 reports only TS5103; 6.0 reports only TS2591 and TS2584 (the type errors in `main.ts`, because TS5011 applies only when files are written); 7.0 reports two TS5108 and two TS5102 errors.
+
+<Solution>
+
+```bash frame="terminal"
+npx -p typescript@5.9.3 tsc --noEmit --pretty false
+```
+
+```text
+tsconfig.json(12,27): error TS5103: Invalid value for '--ignoreDeprecations'.
+```
+
+On 6.0 the deprecations are silent and the checker reaches the code, so the missing `types` shows. On 7.0:
+
+```text
+tsconfig.json(3,15): error TS5108: Option 'target=ES5' has been removed. Please remove it from your configuration.
+tsconfig.json(6,25): error TS5108: Option 'moduleResolution=node10' has been removed. Please remove it from your configuration.
+tsconfig.json(7,5): error TS5102: Option 'downlevelIteration' has been removed. Please remove it from your configuration.
+tsconfig.json(8,5): error TS5102: Option 'baseUrl' has been removed. Please remove it from your configuration.
+  Use '"paths": {"*": ["./*"]}' instead.
+```
+
+</Solution>
+
+</Exercise>
+
+<Exercise title="strict by default">
+
+A 5.9 project's `tsconfig.json` sets only `target`, `module` and `noEmit`, and never set `strict`. It holds this file:
+
+```ts title="up_area.ts"
+export function area(width, height) {
+  return width * height;
+}
+
+console.log(area(3, 4));
+```
+
+Predict what `npx tsc --pretty false` reports on 5.9 and on 6.0, then fix the file rather than turning `strict` off. Expected result: 5.9 reports nothing; 6.0 and 7.0 report TS7006 for `width` and `height`. The fixed file prints `12`.
+
+<Solution>
+
+```bash frame="terminal"
+npx -p typescript@6.0.3 tsc --pretty false
+```
+
+```text
+up_area.ts(1,22): error TS7006: Parameter 'width' implicitly has an 'any' type.
+up_area.ts(1,29): error TS7006: Parameter 'height' implicitly has an 'any' type.
+```
+
+`strict` turned on `noImplicitAny`. Annotate the parameters:
+
+```ts title="ex_up_area.ts"
+export function area(width: number, height: number): number {
+  return width * height;
+}
+
+console.log(area(3, 4));
+```
+
+```text
+12
+```
+
+In a large codebase, `"strict": false` in the config is a legitimate first step during the upgrade, followed by the rollout in the [next lesson](../strictness-at-scale/).
+
+</Solution>
+
+</Exercise>
+
+<Exercise title="baseUrl as a lookup root">
+
+Another project has `"baseUrl": "./src"`, `"moduleResolution": "node"` and `"module": "esnext"`, and `src/main.ts` imports `greet` from `"lib/greet.js"`, a file at `src/lib/greet.ts`. It builds on 5.9, but `node dist/main.js` fails with `ERR_MODULE_NOT_FOUND`. Run `--fixBaseUrl` (with 6.0 installed), read its warning, then make the project build on 7.0 and run. Expected result: the codemod removes `baseUrl` and warns "1 project rely on baseUrl for module resolution"; 7.0 then reports TS2307 for `'lib/greet.js'`; after your fix, `node dist/main.js` prints `Hello, Ada!` on Node 22, 24 and 26.
+
+<Solution>
+
+`baseUrl` made `lib/greet.js` resolve for the checker only. Node treats it as a package name, which is why the 5.9 build never ran without a bundler. The codemod cannot fix that in config, so it removes `baseUrl` and warns. A relative import fixes both tools:
+
+```ts title="src/main.ts"
+import { greet } from "./lib/greet.js";
+
+console.log(greet("Ada"));
+```
+
+The config, with `rootDir` and Node resolution:
+
+```json title="tsconfig.json"
+{
+  "compilerOptions": {
+    "target": "es2020",
+    "module": "nodenext",
+    "rootDir": "./src",
+    "outDir": "dist",
+    "strict": true
+  },
+  "include": ["src"]
+}
+```
+
+Keeping bare specifiers would also work, through `paths` plus a bundler, or through [subpath imports](../../intermediate/module-resolution/) in `package.json`. Either is more work than a relative path in a small project.
+
+</Solution>
+
+</Exercise>
+
+## Summary
+
+- Go through 6.0: its errors (TS5101, TS5107, TS5011) list what 7.0 will reject, while the old options still work.
+- `ignoreDeprecations: "6.0"` is a bridge for one release; 5.9 rejects it and 7.0 ignores it.
+- `ts5to6` removes `baseUrl` and sets `rootDir`; review its diff, especially when it warns.
+- Replace ES5 with an ES2015+ target, `node10` with `nodenext` or `bundler`, and set `types` and `rootDir` explicitly. A config written that way works on 5.9, 6.0 and 7.0.
+- Compare declaration output with 6.0's `--stableTypeOrdering`, and keep tools that use the compiler API on 6.0.
+
+Next: turning on stricter checks across a large codebase without stopping work.
