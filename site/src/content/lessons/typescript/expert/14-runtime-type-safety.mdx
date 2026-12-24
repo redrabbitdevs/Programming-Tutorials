@@ -1,0 +1,373 @@
+---
+language: typescript
+level: expert
+module: TypeScript at scale
+order: 14
+title: Types at runtime boundaries
+description: Keep types honest where data enters a program, with types generated from an API contract, parsers checked against them, environment variables read once into a typed config, and database rows turned into branded IDs.
+minVersion: "5.0"
+objectives:
+  - Generate types from an OpenAPI or JSON Schema contract, and check a parser against them
+  - Read environment variables once, at startup, into a typed configuration
+  - Use `satisfies` to keep defaults precise
+  - Turn database rows into typed values with branded IDs
+estimatedMinutes: 40
+fundamentals: []
+---
+
+Inside a program, types are checked facts. At its edges, they are claims: an HTTP body, an environment variable or a database row has whatever type the outside world gave it, whatever the annotation says. The [boundaries lesson](../../intermediate/unknown-at-boundaries/) showed the basic tool, a parser that takes `unknown` and returns a typed value. In a large codebase two more problems appear. The same shape is written down in several places, which drift apart, and boundaries multiply until nobody knows which values were checked.
+
+The rule that solves both: **each shape has one source**, and every boundary either derives its type from that source or checks against it.
+
+## Types from the contract
+
+When an API is described by an OpenAPI document, the document is the source. Here is a fragment for one endpoint and one schema:
+
+```yaml title="openapi.yaml"
+components:
+  schemas:
+    User:
+      type: object
+      required: [id, email]
+      properties:
+        id: { type: integer }
+        email: { type: string }
+        nickname: { type: string }
+```
+
+[openapi-typescript](https://openapi-ts.dev/) turns it into types (the full file also has `openapi`, `info` and a `/users/{id}` path):
+
+```bash frame="terminal"
+npx openapi-typescript openapi.yaml -o api.d.ts
+```
+
+```text
+✨ openapi-typescript 7.13.0
+🚀 openapi.yaml → api.d.ts [19.8ms]
+```
+
+The output has an interface for each path and a `components` interface holding the schemas:
+
+```ts
+export interface components {
+    schemas: {
+        User: {
+            id: number;
+            email: string;
+            nickname?: string;
+        };
+    };
+}
+```
+
+Commit the generated file and regenerate it in a script, such as `"gen:api"` in `package.json`, whenever the contract changes. Never edit it by hand.
+
+## A parser checked against the contract
+
+A generated type describes what the server promises. It checks nothing at run time. The data still needs a parser, and the generated type becomes its return type:
+
+```ts title="user.ts"
+import type { components } from "./api.js";
+
+export type User = components["schemas"]["User"];
+
+function fail(message: string): never {
+  throw new TypeError(message);
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null;
+}
+```
+
+(`./api.js` names the generated `api.d.ts`, the same way a `.js` import names a `.ts` file.) Each field is checked before it is used, and the result is built from the checked values:
+
+```ts title="user.ts (continued)"
+export function parseUser(value: unknown): User {
+  if (!isRecord(value)) fail("expected an object");
+  const { id, email, nickname } = value;
+  if (typeof id !== "number") fail("id: not a number");
+  if (!Number.isInteger(id)) fail("id: not an integer");
+  if (typeof email !== "string") fail("email: not a string");
+  if (nickname === undefined) return { id, email };
+  if (typeof nickname !== "string") fail("nickname: not a string");
+  return { id, email, nickname };
+}
+```
+
+A short program feeds it a good body and a bad one:
+
+```ts title="user_demo.ts"
+import { parseUser } from "./user.ts";
+
+const bodies = [
+  '{"id": 7, "email": "ada@example.com", "nickname": "ada"}',
+  '{"id": "7", "email": "ada@example.com"}',
+];
+for (const body of bodies) {
+  try {
+    console.log(parseUser(JSON.parse(body)));
+  } catch (error) {
+    console.log(String(error));
+  }
+}
+```
+
+```text
+{ id: 7, email: 'ada@example.com', nickname: 'ada' }
+TypeError: id: not a number
+```
+
+The payoff comes when the contract changes. Suppose the API team adds a required `role` with the values `admin` and `member`. After regenerating, the checker finds every parser that no longer builds a complete `User`:
+
+```bash frame="terminal"
+npx tsc --noEmit --pretty false
+```
+
+```text
+user.ts(19,31): error TS2741: Property 'role' is missing in type '{ id: number; email: string; }' but required in type '{ id: number; email: string; nickname?: string | undefined; role: "admin" | "member"; }'.
+user.ts(21,3): error TS2741: Property 'role' is missing in type '{ id: number; email: string; nickname: string; }' but required in type '{ id: number; email: string; nickname?: string | undefined; role: "admin" | "member"; }'.
+```
+
+Drift between contract and code is now a compile error, not a production incident. Schema libraries such as Zod and Valibot run the other way: you write the schema in TypeScript, and both the check and the type (`z.infer<typeof User>`) come from it. Either direction works, as long as there is one source.
+
+## Environment variables
+
+`process.env` is typed `NodeJS.ProcessEnv`, in which every key is `string | undefined`, and nothing checks it. Read it once, at startup, into a typed object:
+
+```ts title="env.ts"
+const LEVELS = ["debug", "info", "warn"] as const;
+type Level = (typeof LEVELS)[number];
+
+export type Config = { port: number; databaseUrl: string; logLevel: Level };
+
+const defaults = { port: 3000, logLevel: "info" } satisfies Partial<Config>;
+
+function isLevel(text: string): text is Level {
+  return LEVELS.some((level) => level === text);
+}
+```
+
+[`satisfies`](../../intermediate/satisfies-operator/) checks the defaults against `Config` but keeps their own types, so `defaults.port` is a `number`. Annotated as `Partial<Config>` instead, it would be `number | undefined`, and the function below would fail to compile with four errors. Each variable is then parsed, and the first problem stops the program:
+
+```ts title="env.ts (continued)"
+export function loadConfig(env: NodeJS.ProcessEnv): Config {
+  const port = env.PORT === undefined ? defaults.port : Number(env.PORT);
+  if (!Number.isInteger(port) || port < 1 || port > 65_535) {
+    throw new Error(`PORT: expected a port number, got "${env.PORT}"`);
+  }
+  const databaseUrl = env.DATABASE_URL;
+  if (!databaseUrl) throw new Error("DATABASE_URL: required");
+  const logLevel = env.LOG_LEVEL ?? defaults.logLevel;
+  if (!isLevel(logLevel)) {
+    throw new Error(`LOG_LEVEL: expected one of ${LEVELS.join(", ")}`);
+  }
+  return { port, databaseUrl, logLevel };
+}
+```
+
+The application calls `loadConfig(process.env)` once, in its entry point, and passes the `Config` on. Taking `env` as a parameter makes the function easy to test with plain objects:
+
+```ts title="env_demo.ts"
+import { loadConfig } from "./env.ts";
+
+console.log(loadConfig({ DATABASE_URL: "file:shop.db" }));
+const broken = [
+  { PORT: "eighty", DATABASE_URL: "file:shop.db" },
+  { PORT: "8080" },
+  { DATABASE_URL: "file:shop.db", LOG_LEVEL: "verbose" },
+];
+for (const env of broken) {
+  try {
+    loadConfig(env);
+  } catch (error) {
+    console.log(String(error));
+  }
+}
+```
+
+```text
+{ port: 3000, databaseUrl: 'file:shop.db', logLevel: 'info' }
+Error: PORT: expected a port number, got "eighty"
+Error: DATABASE_URL: required
+Error: LOG_LEVEL: expected one of debug, info, warn
+```
+
+Failing at startup with a clear message beats failing an hour later, when the first request tries to use a port of `NaN`.
+
+## Database rows
+
+A database driver cannot know your schema. Node's built-in [`node:sqlite`](https://nodejs.org/api/sqlite.html) types every row as `Record<string, SQLOutputValue>`, where a value is `null`, a number, a `bigint`, a string or bytes. On Node 22 it prints an `ExperimentalWarning` on stderr; 24 and 26 do not. Rows get a parser like any other input, and this is also the place to create [branded IDs](../../advanced/branded-types/):
+
+```ts title="users_db.ts"
+import type { DatabaseSync } from "node:sqlite";
+
+declare const brand: unique symbol;
+export type UserId = number & { readonly [brand]: "UserId" };
+export type UserRow = { id: UserId; email: string };
+
+function toUserRow(row: Record<string, unknown>): UserRow {
+  const { id, email } = row;
+  if (typeof id !== "number" || typeof email !== "string") {
+    throw new TypeError(`users: unexpected row ${JSON.stringify(row)}`);
+  }
+  return { id: id as UserId, email };
+}
+```
+
+`toUserRow` is the only place that turns a number into a `UserId`. The table's functions return parsed rows, and `find` accepts only a `UserId`:
+
+```ts title="users_db.ts (continued)"
+export function usersTable(db: DatabaseSync) {
+  db.exec(`CREATE TABLE IF NOT EXISTS users (
+    id INTEGER PRIMARY KEY, email TEXT NOT NULL UNIQUE)`);
+  const insert = db.prepare(
+    "INSERT INTO users (email) VALUES (?) RETURNING id, email",
+  );
+  const byId = db.prepare("SELECT id, email FROM users WHERE id = ?");
+  return {
+    add: (email: string): UserRow => toUserRow(insert.get(email) ?? {}),
+    find(id: UserId): UserRow | undefined {
+      const row = byId.get(id);
+      return row === undefined ? undefined : toUserRow(row);
+    },
+  };
+}
+```
+
+```ts title="users_demo.ts"
+import { DatabaseSync } from "node:sqlite";
+import { usersTable } from "./users_db.ts";
+
+const users = usersTable(new DatabaseSync(":memory:"));
+const ada = users.add("ada@example.com");
+console.log(ada, users.find(ada.id));
+```
+
+```text
+{ id: 1, email: 'ada@example.com' } { id: 1, email: 'ada@example.com' }
+```
+
+`users.find(1)` does not compile (TS2345, "Argument of type 'number' is not assignable to parameter of type 'UserId'"). An ID can only come from a row, so a number typed in by hand, or an ID from another table, cannot be used by mistake.
+
+## Common pitfalls
+
+- **Treating generated types as validation.** `api.d.ts` disappears at run time. Data from the network still goes through a parser.
+- **Casting at the boundary.** `(await response.json()) as User` compiles and checks nothing. A cast belongs in one small function that has just checked the value, like `toUserRow`.
+- **Reading `process.env` everywhere.** Each read is a new unchecked boundary. Read once, pass the `Config`.
+- **Hand-editing generated files.** The next regeneration silently undoes the change. Change the contract instead.
+- **Trusting your own database.** Migrations, manual fixes and other services write to it too. Parse rows at the edge, where it is cheap.
+
+## Exercises
+
+<Exercise title="From JSON Schema">
+
+A team keeps `product.schema.json`: an object with required `sku` (string), `price` (integer, minimum 0) and `tags` (array of strings), and `"additionalProperties": false`. Generate a type with [json-schema-to-typescript](https://github.com/bcherny/json-schema-to-typescript) (`npx -p json-schema-to-typescript json2ts -i product.schema.json -o product.d.ts`), and write `parseProduct(value: unknown): Product` that enforces everything the schema says, including the extra-field rule. Expected result: for `{"sku": "A1", "price": 250, "tags": ["tea"]}`, `{"sku": "A1", "price": 2.5, "tags": []}` and the first object plus `"color": "red"`, it prints the product, `TypeError: price: not a whole number of cents` and `TypeError: unexpected field: color`.
+
+<Solution>
+
+The generated type keeps only what TypeScript can express. `minimum` and "integer" become plain `number`, and `additionalProperties: false` has no type at all:
+
+```ts
+export interface Product {
+  sku: string;
+  price: number;
+  tags: string[];
+}
+```
+
+So the parser checks those rules itself. The full program is `ex_bd_product.ts` in the examples; its core:
+
+```ts
+export function parseProduct(value: unknown): Product {
+  if (!isRecord(value)) fail("expected an object");
+  const extra = Object.keys(value).find((key) => !FIELDS.has(key));
+  if (extra !== undefined) fail(`unexpected field: ${extra}`);
+  const { sku, price, tags } = value;
+  if (typeof sku !== "string") fail("sku: not a string");
+  if (typeof price !== "number" || !Number.isInteger(price) || price < 0) {
+    fail("price: not a whole number of cents");
+  }
+  if (!isStrings(tags)) fail("tags: not a list of strings");
+  return { sku, price, tags };
+}
+```
+
+`FIELDS` is `new Set(["sku", "price", "tags"])`, and `isStrings` is a type predicate that checks `Array.isArray(value)` and every element.
+
+</Solution>
+
+</Exercise>
+
+<Exercise title="Orders and their IDs">
+
+Add an `orders` table (`id`, `user_id`, `cents`) with its own `OrderId` brand and an `ordersTable(db)` that offers `add(userId, cents)` and `forUser(userId)`, both taking a `UserId`. Expected result: after adding two orders of 900 and 1250 cents for the second user, `forUser` prints `[ { id: 1, userId: 2, cents: 900 }, { id: 2, userId: 2, cents: 1250 } ]` for that user and `[]` for the first; `users.find(order.id)` does not compile.
+
+<Solution>
+
+The row parser maps the column `user_id` to a branded `userId`:
+
+```ts
+function toOrderRow(row: Record<string, unknown>): OrderRow {
+  const { id, user_id, cents } = row;
+  if (
+    typeof id !== "number" ||
+    typeof user_id !== "number" ||
+    typeof cents !== "number"
+  ) {
+    throw new TypeError(`orders: unexpected row ${JSON.stringify(row)}`);
+  }
+  return { id: id as OrderId, userId: user_id as UserId, cents };
+}
+```
+
+`forUser` is `byUser.all(userId).map(toOrderRow)`. The full program is `ex_bd_orders.ts`. The mix-up fails with TS2345, "Argument of type 'OrderId' is not assignable to parameter of type 'UserId'", because the two brands are different properties.
+
+</Solution>
+
+</Exercise>
+
+<Exercise title="Every problem at once">
+
+Change `loadConfig` so that it reports every problem in one error instead of stopping at the first. Expected result: `loadConfig({ PORT: "eighty", LOG_LEVEL: "verbose" })` throws an error whose message lists three lines, for `PORT`, `DATABASE_URL` and `LOG_LEVEL`, and a valid environment still returns a `Config`.
+
+<Solution>
+
+Collect messages in an array and throw once at the end. `LEVELS.find` returns the matching literal or `undefined`, which also narrows the type:
+
+```ts
+  const text = env.LOG_LEVEL ?? "info";
+  const logLevel = LEVELS.find((level) => level === text);
+  if (logLevel === undefined) {
+    problems.push(`LOG_LEVEL: expected one of ${LEVELS.join(", ")}`);
+  }
+  if (problems.length > 0 || logLevel === undefined) {
+    throw new Error(`bad environment:\n  ${problems.join("\n  ")}`);
+  }
+  return { port, databaseUrl, logLevel };
+```
+
+The full function is `ex_bd_env.ts`. Its output:
+
+```text
+Error: bad environment:
+  PORT: expected a port number, got "eighty"
+  DATABASE_URL: required
+  LOG_LEVEL: expected one of debug, info, warn
+{ port: 3000, databaseUrl: 'file:shop.db', logLevel: 'warn' }
+```
+
+Someone fixing a deployment then sees all three problems in one run, not one per restart.
+
+</Solution>
+
+</Exercise>
+
+## Summary
+
+- Give each shape one source: a contract you generate types from, or a schema the type is derived from.
+- A generated type is a return type for a parser, not a check. When the contract changes, regenerate, and `tsc` finds the parsers that no longer fit.
+- Read `process.env` once into a typed `Config`; `satisfies` keeps defaults precise.
+- Parse database rows like any other input, and create branded IDs only there.
+
+Next: putting the whole course to work in a type-safety review of a real application.
